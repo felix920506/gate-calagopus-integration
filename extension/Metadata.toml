@@ -1,0 +1,3 @@
+package_name = "dev.felix920506.gaterouting"
+name = "Gate Routing"
+panel_version = ">=1.2.11"

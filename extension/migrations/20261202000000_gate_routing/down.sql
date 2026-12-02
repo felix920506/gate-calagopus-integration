@@ -1,0 +1,12 @@
+ALTER TABLE nodes DROP COLUMN IF EXISTS gate_backend_host;
+ALTER TABLE servers DROP COLUMN IF EXISTS gate_hostname_limit;
+DROP TABLE IF EXISTS gate_pending_hostnames;
+DROP TABLE IF EXISTS gate_catch_alls;
+DROP TABLE IF EXISTS gate_static_routes;
+DROP TABLE IF EXISTS gate_hostnames;
+DROP TABLE IF EXISTS gate_zones;
+DROP TABLE IF EXISTS gate_edge_target_gateways;
+DROP TABLE IF EXISTS gate_edge_targets;
+DROP TABLE IF EXISTS gate_links;
+DROP TABLE IF EXISTS gate_gateway_reach;
+DROP TABLE IF EXISTS gate_gateways;

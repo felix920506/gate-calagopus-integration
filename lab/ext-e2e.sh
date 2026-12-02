@@ -1,0 +1,171 @@
+#!/usr/bin/env bash
+# End-to-end checks for the Calagopus extension: configures the lab topology
+# through the extension's admin API (the same network gatectl.yaml describes),
+# then checks routing, DNS, the pending queue, limits and the user API.
+#
+# Needs the extension installed in the lab panel (./lab.sh ext).
+set -uo pipefail
+LAB="$(cd "$(dirname "$0")" && pwd)"
+cd "$LAB"
+compose() { docker compose -f "$LAB/compose.yml" "$@"; }
+psql_panel() { docker compose -f "$LAB/panel/compose.yml" exec -T db psql -U panel -d panel -qtAc "$1"; }
+ping() { compose exec -T player /opt/bin/mcping "$@" 2>&1; }
+PANEL=http://127.0.0.1:18000
+JAR="$LAB/.run/ext-e2e.cookies"
+A=/api/admin/gate-routing
+
+PASS=0; FAIL=0
+check() { # name, haystack, needle
+  if [[ "$2" == *"$3"* ]]; then PASS=$((PASS+1)); echo "  ok   $1"; else FAIL=$((FAIL+1)); echo "  FAIL $1"; echo "       expected to contain: $3"; echo "       got: ${2:0:500}"; fi
+}
+check_not() {
+  if [[ "$2" != *"$3"* ]]; then PASS=$((PASS+1)); echo "  ok   $1"; else FAIL=$((FAIL+1)); echo "  FAIL $1 (unexpected: $3)"; echo "       got: ${2:0:500}"; fi
+}
+# api METHOD PATH [JSON] -> body (with HTTP status appended as "\nHTTP <code>")
+api() {
+  curl -sS -b "$JAR" -c "$JAR" -X "$1" "$PANEL$2" -H 'Content-Type: application/json' -H 'Accept: application/json' \
+    ${3:+--data "$3"} -w '\nHTTP %{http_code}'
+}
+body() { api "$@" | sed '$d'; }
+jqr() { jq -r "$1"; }
+
+echo "== reset lab"
+./lab.sh up >/dev/null 2>&1 || { echo "lab up failed"; exit 1; }
+mkdir -p .run && rm -f "$JAR"
+# the seed reset the extension's settings rows; restart so the panel drops
+# its cached copy (it would otherwise write the old values back)
+docker restart gcp-panel-web-1 >/dev/null
+sleep 3; until curl -fs -o /dev/null $PANEL/api/settings; do sleep 2; done
+psql_panel "update servers set suspended=false"
+docker exec gcp-panel-web-1 panel-rs users create --username labadmin --email labadmin@example.invalid \
+  --name-first Lab --name-last Admin --password 'lab-admin-password' --admin true >/dev/null 2>&1 || true
+login=$(api POST /api/auth/login '{"user":"labadmin","password":"lab-admin-password"}')
+check "admin login" "$login" "HTTP 200"
+st=$(api GET $A/status)
+check "extension routes are mounted" "$st" "HTTP 200"
+check "fresh install is unconfigured" "$st" '"setup_state":"unconfigured"'
+
+echo "== settings"
+r=$(api PUT $A/settings '{"cloudflare_api_token":"lab-cf-token","general":{"cloudflare_api_base":"http://10.50.0.5:8787/client/v4","hostname_grace_minutes":0,"sync_interval_secs":5,"persist":true,"setup_state":"x","render":{"reserved_names":["panel.example.com"]}}}')
+check "settings saved" "$r" "HTTP 200"
+check "token stored (not returned)" "$(body GET $A/settings)" '"has_cloudflare_api_token":true'
+
+echo "== gateways"
+FRA=00000000-0000-4000-8000-000000000010
+AMS=00000000-0000-4000-8000-000000000011
+gw() { body POST $A/gateways "$1" | jqr .uuid; }
+IN1=$(gw '{"name":"gw-in-1","api_url":"http://10.50.0.11:8443","api_token":"lab-token-gw-in-1","upstream_address":"10.20.0.11:25565","egress_ips":["10.20.0.11"],"reach_mode":"none"}')
+IN2=$(gw '{"name":"gw-in-2","api_url":"http://10.50.0.12:8080","upstream_address":"10.20.0.12:25565","egress_ips":["10.20.0.12"],"reach_mode":"none"}')
+IN3=$(gw "{\"name\":\"gw-in-3\",\"api_url\":\"http://10.50.0.13:8080\",\"upstream_address\":\"10.40.0.13:25565\",\"egress_ips\":[\"10.40.0.13\"],\"reach_mode\":\"some\",\"reach_locations\":[\"$AMS\"]}")
+FA=$(gw "{\"name\":\"gw-fra-a\",\"api_url\":\"http://10.50.0.21:8080\",\"upstream_address\":\"10.20.0.21:25565\",\"egress_ips\":[\"10.30.0.21\"],\"reach_mode\":\"some\",\"reach_locations\":[\"$FRA\"]}")
+FB=$(gw "{\"name\":\"gw-fra-b\",\"api_url\":\"http://10.50.0.22:8080\",\"upstream_address\":\"10.20.0.22:25565\",\"egress_ips\":[\"10.30.0.22\"],\"reach_mode\":\"some\",\"reach_locations\":[\"$FRA\"]}")
+gws=$(body GET $A/gateways)
+check "five gateways registered" "$(echo "$gws" | jq length)" "5"
+check "gw-in-1 probed through its token-protected API" "$(echo "$gws" | jq -c '.[]|select(.name=="gw-in-1").detected')" '"inbound_mode":"direct"'
+check "gw-fra-a detected as PROXY-mode" "$(echo "$gws" | jq -c '.[]|select(.name=="gw-fra-a").detected')" '"inbound_mode":"proxy"'
+check "token is not exposed" "$gws" '"has_token":true'
+check_not "...and not its ciphertext" "$gws" 'api_token'
+check "new gateways start in observe mode" "$(echo "$gws" | jq -r '[.[].mode]|unique|join(",")')" "observe"
+
+echo "== graph"
+bad=$(api PUT $A/links "[{\"from_gateway\":\"$IN1\",\"to_gateway\":\"$IN3\",\"priority\":0}]")
+check "link into a direct gateway is refused" "$bad" "HTTP 400"
+check "...with the D14 reason" "$bad" "D14"
+check "refused links were rolled back" "$(body GET $A/links)" "[]"
+r=$(api PUT $A/links "[{\"from_gateway\":\"$IN1\",\"to_gateway\":\"$FA\",\"priority\":0},{\"from_gateway\":\"$IN1\",\"to_gateway\":\"$FB\",\"priority\":1},{\"from_gateway\":\"$IN2\",\"to_gateway\":\"$FA\",\"priority\":1},{\"from_gateway\":\"$IN2\",\"to_gateway\":\"$FB\",\"priority\":0}]")
+check "lab links saved" "$r" "HTTP 200"
+EU=$(body POST $A/targets "{\"name\":\"edge-eu.play.example.com\",\"gateways\":[\"$IN1\",\"$IN2\"]}" | jqr .uuid)
+AMST=$(body POST $A/targets "{\"name\":\"edge-ams.play.example.com\",\"gateways\":[\"$IN3\"]}" | jqr .uuid)
+z=$(api POST $A/zones "{\"name\":\"play.example.com\",\"default_target_uuid\":\"$EU\",\"is_default\":true}")
+check "zone id looked up through the Cloudflare API" "$z" '"cf_zone_id":"zone-example"'
+
+echo "== setup from scratch (D10)"
+check "scratch queues every existing server" "$(body POST $A/setup/scratch)" '"queued":5'
+pend=$(body GET $A/pending)
+check "pending servers get no deadline (wait for an admin)" "$(echo "$pend" | jq -r '[.[].deadline]|unique|join(",")')" ""
+check "generation preview uses the short id" "$pend" '"would_generate":"0a050000.play.example.com"'
+
+echo "== hostnames"
+SURV=aa010000-0000-4000-8000-000000000040; CREA=aa020000-0000-4000-8000-000000000041
+SKY=aa030000-0000-4000-8000-000000000042; BROK=aa040000-0000-4000-8000-000000000043; NEWB=aa050000-0000-4000-8000-000000000044
+r=$(api POST $A/hostnames "{\"server\":\"$SURV\",\"hostname\":\"Survival.Play.Example.com\",\"route_overrides\":{\"proxyProtocol\":true}}")
+check "admin assigns a hostname (normalized)" "$r" "HTTP 200"
+check "default zone target applied" "$(body GET "$A/hostnames?server=$SURV")" '"target":"edge-eu.play.example.com"'
+r=$(api POST $A/hostnames "{\"server\":\"$SURV\",\"hostname\":\"survival2.play.example.com\"}")
+check "second hostname refused by the default limit of 1 (D6)" "$r" "HTTP 400"
+check "...naming the limit" "$r" "1 of 1"
+api PUT $A/servers/$SURV/limit '{"limit":2}' >/dev/null
+r=$(api POST $A/hostnames "{\"server\":\"$SURV\",\"hostname\":\"survival2.play.example.com\"}")
+check "allowed after an admin raises the limit" "$r" "HTTP 200"
+S2=$(echo "$r" | sed '$d' | jqr .uuid)
+check "limit visible as feature_limits.hostnames" "$(psql_panel "select gate_hostname_limit from servers where uuid='$SURV'")" "2"
+check "reserved names are refused" "$(api POST $A/hostnames "{\"server\":\"$CREA\",\"hostname\":\"panel.example.com\"}")" "HTTP 400"
+check "duplicate hostnames are refused" "$(api POST $A/hostnames "{\"server\":\"$CREA\",\"hostname\":\"survival.play.example.com\"}")" "already assigned"
+api POST $A/hostnames "{\"server\":\"$CREA\",\"hostname\":\"creative.play.example.com\"}" >/dev/null
+api POST $A/hostnames "{\"server\":\"$SKY\",\"hostname\":\"skyblock.play.example.com\",\"target_uuid\":\"$AMST\"}" >/dev/null
+api POST $A/hostnames "{\"server\":\"$BROK\",\"hostname\":\"broken.play.example.com\",\"target_uuid\":\"$AMST\"}" >/dev/null
+check "pending entry cleared when assigned" "$(body GET $A/pending | jq -r '[.[].server_name]|join(",")')" "newbie"
+check "generate from the pending queue" "$(api POST $A/pending/$NEWB/generate)" "HTTP 200"
+check "generated name is <uuid_short>.<default zone>" "$(body GET "$A/hostnames?server=$NEWB")" '"hostname":"0a050000.play.example.com"'
+check "queue is empty" "$(body GET $A/pending)" "[]"
+
+echo "== observe mode writes nothing"
+s=$(body POST $A/sync)
+check "observe gateways are only compared" "$s" '"action":"observe: differs (not applied)"'
+check "no DNS while no ingress is managed" "$(./lab.sh dns)" '"name":"edge-eu.play.example.com"'
+check_not "...no hostname records yet" "$(./lab.sh dns)" 'calagopus-gate:'
+diff=$(body GET $A/gateways/$IN1/diff)
+check "diff shows the routes gw-in-1 would get" "$diff" '"survival.play.example.com"'
+
+echo "== manage"
+for g in $IN1 $IN2 $IN3 $FA $FB; do api POST $A/gateways/$g/mode '{"mode":"managed"}' >/dev/null; done
+s=$(body POST $A/sync)
+check "inner gateways applied" "$(echo "$s" | jq -r '.gateways["gw-fra-a"].action')" "applied"
+check "ingress gateways applied" "$(echo "$s" | jq -r '.gateways["gw-in-1"].action')" "applied"
+live=$(echo "$s" | jq -r '.live_hostnames|join(",")')
+check "survival live" "$live" "survival.play.example.com"
+check "generated hostname live" "$live" "0a050000.play.example.com"
+check_not "broken (0.0.0.0 allocation) not live" "$live" "broken.play.example.com"
+hn=$(body GET $A/hostnames)
+check "DNS synced for survival" "$(echo "$hn" | jq -r '.[]|select(.hostname=="survival.play.example.com").dns_state')" "synced"
+check "broken explains why it is pending" "$(echo "$hn" | jq -r '.[]|select(.hostname=="broken.play.example.com").dns_error')" "unroutable"
+dns=$(./lab.sh dns)
+check "CNAME created, DNS-only, tagged" "$dns" '"name":"creative.play.example.com","proxied":false,"ttl":1,"type":"CNAME"'
+check "ownership comment" "$dns" '"comment":"calagopus-gate:'
+
+echo "== routing"
+check "survival via gw-in-1 keeps the player IP through 2 hops" "$(ping 10.10.0.11:25565 --host survival.play.example.com --login)" "fra-survival host=survival.play.example.com client=10.10.0.2"
+check "creative via gw-in-2" "$(ping 10.10.0.12:25565 --host creative.play.example.com --login)" "fra-creative"
+check "generated hostname reaches newbie" "$(ping 10.10.0.11:25565 --host 0a050000.play.example.com --login)" "fra-newbie"
+check "skyblock direct via gw-in-3" "$(ping 10.10.0.13:25565 --host skyblock.play.example.com --login)" "ams-skyblock"
+check "unknown host hits the catch-all" "$(ping 10.10.0.11:25565 --host nope.play.example.com)" "Unknown server address"
+
+echo "== user view (read-only)"
+u=$(body GET /api/client/servers/$SURV/gate-routing)
+check "server API lists hostnames with live state" "$u" '"hostname":"survival.play.example.com","live":true'
+check "server API reports the limit" "$u" '"limit":2'
+check "feature_limits.hostnames on the server API" "$(body GET /api/client/servers/$SURV)" '"hostnames":2'
+
+echo "== panel changes and the background loop"
+psql_panel "update servers set suspended=true where name='creative'"
+body POST $A/sync >/dev/null
+check "suspended server shows the suspended MOTD" "$(ping 10.10.0.11:25565 --host creative.play.example.com)" "suspended"
+psql_panel "update servers set suspended=false where name='creative'"
+api DELETE $A/hostnames/$S2 >/dev/null
+# no manual sync: the delete kicks the background task
+gone=""; for i in $(seq 1 20); do gone=$(./lab.sh dns); [[ "$gone" != *survival2.play.example.com* ]] && break; sleep 1; done
+check_not "removed hostname's record deleted by the background pass" "$gone" "survival2.play.example.com"
+check "creative routable again after unsuspend (background pass)" "$(sleep 7; ping 10.10.0.11:25565 --host creative.play.example.com --login)" "fra-creative"
+
+echo "== import scan of the managed setup"
+imp=$(body POST $A/import/scan)
+# broken has no live route (its allocation is 0.0.0.0), so 4 of the 5 are found
+check "scan classifies the live routes" "$(echo "$imp" | jq -r '.plan.hostnames|length')" "4"
+check "nothing blocked" "$(echo "$imp" | jq -r .committable)" "true"
+
+echo "== permissions"
+check "status needs an admin session" "$(curl -sS -o /dev/null -w '%{http_code}' $PANEL$A/status)" "401"
+
+echo
+echo "passed: $PASS  failed: $FAIL"
+[ "$FAIL" -eq 0 ]

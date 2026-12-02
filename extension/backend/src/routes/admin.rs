@@ -1,0 +1,1062 @@
+//! Admin API under `/api/admin/gate-routing`. These endpoints serve the
+//! extension's own admin page, so they are registered without OpenAPI docs.
+
+use crate::{db, hostnames, reconciler, settings};
+use axum::{
+    extract::{Path, Query},
+    routing::{get, post, put},
+};
+use gate_routing_core::import::{classify, GatewayRoutes};
+use gate_routing_core::model::RouteOverrides;
+use gate_routing_core::route::LiteRoute;
+use serde::Deserialize;
+use serde_json::json;
+use shared::{
+    models::{admin_activity::GetAdminActivityLogger, user::GetPermissionManager},
+    response::{ApiResponse, ApiResponseResult},
+    GetState, State,
+};
+use std::collections::{BTreeMap, BTreeSet};
+use utoipa_axum::router::OpenApiRouter;
+use uuid::Uuid;
+
+const READ: &str = "gate-routing.read";
+const MANAGE: &str = "gate-routing.manage";
+const INFRA: &str = "gate-routing.infrastructure";
+
+fn bad(msg: impl Into<String>) -> ApiResponse {
+    ApiResponse::error(msg.into())
+}
+
+pub fn router(state: &State) -> OpenApiRouter<State> {
+    OpenApiRouter::new()
+        .route("/status", get(status))
+        .route("/sync", post(sync))
+        .route("/plan", get(plan))
+        .route("/settings", get(get_settings).put(put_settings))
+        .route("/gateways", get(list_gateways).post(create_gateway))
+        .route("/gateways/{id}", axum::routing::patch(update_gateway).delete(delete_gateway))
+        .route("/gateways/{id}/probe", post(probe_gateway))
+        .route("/gateways/{id}/diff", get(diff_gateway))
+        .route("/gateways/{id}/mode", post(set_gateway_mode))
+        .route("/links", get(list_links).put(put_links))
+        .route("/targets", get(list_targets).post(create_target))
+        .route("/targets/{id}", put(update_target).delete(delete_target))
+        .route("/zones", get(list_zones).post(create_zone))
+        .route("/zones/{name}", axum::routing::delete(delete_zone))
+        .route("/nodes", get(list_nodes))
+        .route("/nodes/{id}", put(update_node))
+        .route("/servers", get(list_servers))
+        .route("/servers/{id}/limit", put(set_limit))
+        .route("/hostnames", get(list_hostnames).post(create_hostname))
+        .route("/hostnames/{id}", axum::routing::patch(update_hostname).delete(delete_hostname))
+        .route("/pending", get(list_pending))
+        .route("/pending/{server}/generate", post(generate_pending))
+        .route("/setup/scratch", post(setup_scratch))
+        .route("/import/scan", post(import_scan))
+        .route("/import/commit", post(import_commit))
+        .with_state(state.clone())
+}
+
+// ---- status & sync -------------------------------------------------------
+
+async fn status(state: GetState, permissions: GetPermissionManager) -> ApiResponseResult {
+    permissions.has_admin_permission(READ)?;
+    let db = state.database.read();
+    let (token, general) = settings::load(&state).await?;
+    let counts: (i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM gate_hostnames), (SELECT count(*) FROM gate_pending_hostnames), \
+         (SELECT count(*) FROM gate_hostnames WHERE dns_state IN ('conflict','error'))",
+    )
+    .fetch_one(db)
+    .await?;
+    ApiResponse::new_serialized(json!({
+        "setup_state": general.setup_state,
+        "cloudflare_configured": !token.is_empty(),
+        "gateways": db::gateways(db).await?,
+        "hostnames": counts.0,
+        "pending": counts.1,
+        "dns_problems": counts.2,
+        "last_pass": reconciler::last_pass(),
+    }))
+    .ok()
+}
+
+async fn sync(state: GetState, permissions: GetPermissionManager) -> ApiResponseResult {
+    permissions.has_admin_permission(MANAGE)?;
+    let report = reconciler::run_pass(&state, false).await?;
+    ApiResponse::new_serialized(report).ok()
+}
+
+async fn plan(state: GetState, permissions: GetPermissionManager) -> ApiResponseResult {
+    permissions.has_admin_permission(READ)?;
+    let report = reconciler::run_pass(&state, true).await?;
+    ApiResponse::new_serialized(report).ok()
+}
+
+// ---- settings ------------------------------------------------------------
+
+async fn get_settings(state: GetState, permissions: GetPermissionManager) -> ApiResponseResult {
+    permissions.has_admin_permission(READ)?;
+    let (token, general) = settings::load(&state).await?;
+    ApiResponse::new_serialized(json!({ "has_cloudflare_api_token": !token.is_empty(), "general": general })).ok()
+}
+
+#[derive(Deserialize)]
+struct SettingsPayload {
+    /// `None` keeps the stored token, `""` clears it.
+    cloudflare_api_token: Option<String>,
+    general: Option<settings::GeneralSettings>,
+}
+
+async fn put_settings(
+    state: GetState,
+    permissions: GetPermissionManager,
+    activity: GetAdminActivityLogger,
+    shared::Payload(data): shared::Payload<SettingsPayload>,
+) -> ApiResponseResult {
+    permissions.has_admin_permission(INFRA)?;
+    let mut s = state.settings.get_mut().await?;
+    let ext: &mut settings::ExtensionSettingsData = s.find_mut_extension_settings()?;
+    if let Some(t) = &data.cloudflare_api_token {
+        ext.cloudflare_api_token = t.trim().to_string();
+    }
+    if let Some(mut g) = data.general {
+        g.setup_state = ext.general.setup_state.clone(); // changed only by setup/import
+        g.sync_interval_secs = g.sync_interval_secs.clamp(5, 3600);
+        ext.general = g;
+    }
+    s.save().await?;
+    activity
+        .log("settings:extensions:update", json!({ "extension": crate::model::PACKAGE, "token_changed": data.cloudflare_api_token.is_some() }))
+        .await;
+    reconciler::kick();
+    ApiResponse::new_serialized(json!({})).ok()
+}
+
+// ---- gateways ------------------------------------------------------------
+
+async fn list_gateways(state: GetState, permissions: GetPermissionManager) -> ApiResponseResult {
+    permissions.has_admin_permission(READ)?;
+    ApiResponse::new_serialized(db::gateways(state.database.read()).await?).ok()
+}
+
+#[derive(Deserialize)]
+struct GatewayPayload {
+    name: Option<String>,
+    api_url: Option<String>,
+    /// `None` keeps the stored token, `""` clears it.
+    api_token: Option<String>,
+    upstream_address: Option<String>,
+    egress_ips: Option<Vec<String>>,
+    reach_mode: Option<String>,
+    reach_nodes: Option<Vec<Uuid>>,
+    reach_locations: Option<Vec<Uuid>>,
+}
+
+fn check_gateway_fields(p: &GatewayPayload) -> Result<(), ApiResponse> {
+    if let Some(n) = &p.name {
+        if n.is_empty() || n.len() > 64 || !n.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+            return Err(bad("name: 1-64 characters of letters, digits, '-' and '_'"));
+        }
+    }
+    if let Some(u) = &p.api_url {
+        if !(u.starts_with("http://") || u.starts_with("https://")) {
+            return Err(bad("api_url must start with http:// or https://"));
+        }
+    }
+    if let Some(a) = &p.upstream_address {
+        let ok = a.rsplit_once(':').map(|(h, port)| !h.is_empty() && port.parse::<u16>().is_ok()).unwrap_or(false);
+        if !ok {
+            return Err(bad("upstream_address must be host:port"));
+        }
+    }
+    if let Some(ips) = &p.egress_ips {
+        if let Some(bad_ip) = ips.iter().find(|i| i.parse::<std::net::IpAddr>().is_err()) {
+            return Err(bad(format!("egress_ips: {bad_ip} is not an IP address")));
+        }
+    }
+    if let Some(m) = &p.reach_mode {
+        if !["none", "all", "some"].contains(&m.as_str()) {
+            return Err(bad("reach_mode must be none, all or some"));
+        }
+    }
+    Ok(())
+}
+
+async fn write_reach(tx: &mut sqlx::PgConnection, id: Uuid, p: &GatewayPayload) -> Result<(), sqlx::Error> {
+    if p.reach_nodes.is_none() && p.reach_locations.is_none() {
+        return Ok(());
+    }
+    sqlx::query("DELETE FROM gate_gateway_reach WHERE gateway_uuid = $1").bind(id).execute(&mut *tx).await?;
+    for n in p.reach_nodes.iter().flatten() {
+        sqlx::query("INSERT INTO gate_gateway_reach (gateway_uuid, node_uuid) VALUES ($1, $2)")
+            .bind(id)
+            .bind(n)
+            .execute(&mut *tx)
+            .await?;
+    }
+    for l in p.reach_locations.iter().flatten() {
+        sqlx::query("INSERT INTO gate_gateway_reach (gateway_uuid, location_uuid) VALUES ($1, $2)")
+            .bind(id)
+            .bind(l)
+            .execute(&mut *tx)
+            .await?;
+    }
+    Ok(())
+}
+
+async fn encrypt_token(state: &State, token: &Option<String>) -> Result<Option<Option<String>>, anyhow::Error> {
+    Ok(match token.as_deref().map(str::trim) {
+        None => None,
+        Some("") => Some(None),
+        Some(t) => Some(Some(state.database.encrypt_base64(t.to_string()).await?.to_string())),
+    })
+}
+
+fn map_unique(e: sqlx::Error) -> ApiResponse {
+    match &e {
+        sqlx::Error::Database(d) if d.is_unique_violation() => bad("name or upstream address already in use"),
+        sqlx::Error::Database(d) if d.is_foreign_key_violation() => bad("still referenced (edge target or zone)"),
+        _ => e.into(),
+    }
+}
+
+/// Probes one gateway and stores what it reports (inbound mode, trusted proxies).
+async fn probe_and_store(state: &State, id: Uuid) -> Result<serde_json::Value, anyhow::Error> {
+    let db = state.database.write();
+    let rows = db::gateways(db).await?;
+    let row = rows.into_iter().find(|g| g.uuid == id).ok_or_else(|| hostnames::bad("gateway not found"))?;
+    let client = reconciler::gate_clients(state, std::slice::from_ref(&row)).await.remove(&row.name).unwrap();
+    let result = async {
+        let st = client.get_status().await?;
+        let snap = client.get_config().await?;
+        Ok::<_, gate_client::GateError>((st, snap))
+    }
+    .await;
+    match result {
+        Ok((st, snap)) => {
+            let parsed = gate_routing_core::gateconfig::parse_gate_config(&snap.payload, Some(st.version.clone()))?;
+            sqlx::query("UPDATE gate_gateways SET detected = $2, last_error = NULL WHERE uuid = $1")
+                .bind(id)
+                .bind(serde_json::to_value(&parsed.detected)?)
+                .execute(db)
+                .await?;
+            Ok(json!({ "ok": true, "gate_version": st.version, "mode": st.mode, "detected": parsed.detected, "routes": parsed.routes }))
+        }
+        Err(e) => {
+            sqlx::query("UPDATE gate_gateways SET last_error = $2 WHERE uuid = $1").bind(id).bind(e.to_string()).execute(db).await?;
+            Ok(json!({ "ok": false, "error": e.to_string() }))
+        }
+    }
+}
+
+async fn create_gateway(
+    state: GetState,
+    permissions: GetPermissionManager,
+    activity: GetAdminActivityLogger,
+    shared::Payload(p): shared::Payload<GatewayPayload>,
+) -> ApiResponseResult {
+    permissions.has_admin_permission(INFRA)?;
+    check_gateway_fields(&p)?;
+    let (Some(name), Some(api_url), Some(upstream)) = (&p.name, &p.api_url, &p.upstream_address) else {
+        return Err(bad("name, api_url and upstream_address are required"));
+    };
+    let token = encrypt_token(&state, &p.api_token).await?.flatten();
+    let mut tx = state.database.write().begin().await?;
+    let (id,): (Uuid,) = sqlx::query_as(
+        "INSERT INTO gate_gateways (name, api_url, api_token, upstream_address, egress_ips, reach_mode) \
+         VALUES ($1, $2, $3, $4, $5, $6) RETURNING uuid",
+    )
+    .bind(name)
+    .bind(api_url)
+    .bind(token)
+    .bind(upstream)
+    .bind(p.egress_ips.clone().unwrap_or_default())
+    .bind(p.reach_mode.clone().unwrap_or_else(|| "none".into()))
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(map_unique)?;
+    write_reach(&mut tx, id, &p).await?;
+    tx.commit().await?;
+    activity.log("gate-routing:gateway.create", json!({ "uuid": id, "name": name, "api_url": api_url })).await;
+    let probe = probe_and_store(&state, id).await?;
+    ApiResponse::new_serialized(json!({ "uuid": id, "probe": probe })).ok()
+}
+
+async fn update_gateway(
+    state: GetState,
+    permissions: GetPermissionManager,
+    activity: GetAdminActivityLogger,
+    Path(id): Path<Uuid>,
+    shared::Payload(p): shared::Payload<GatewayPayload>,
+) -> ApiResponseResult {
+    permissions.has_admin_permission(INFRA)?;
+    check_gateway_fields(&p)?;
+    let token = encrypt_token(&state, &p.api_token).await?;
+    let mut tx = state.database.write().begin().await?;
+    let r = sqlx::query(
+        "UPDATE gate_gateways SET name = COALESCE($2, name), api_url = COALESCE($3, api_url), \
+         api_token = CASE WHEN $4 THEN $5 ELSE api_token END, upstream_address = COALESCE($6, upstream_address), \
+         egress_ips = COALESCE($7, egress_ips), reach_mode = COALESCE($8, reach_mode) WHERE uuid = $1",
+    )
+    .bind(id)
+    .bind(&p.name)
+    .bind(&p.api_url)
+    .bind(token.is_some())
+    .bind(token.clone().flatten())
+    .bind(&p.upstream_address)
+    .bind(&p.egress_ips)
+    .bind(&p.reach_mode)
+    .execute(&mut *tx)
+    .await
+    .map_err(map_unique)?;
+    if r.rows_affected() == 0 {
+        return Err(bad("gateway not found").with_status(axum::http::StatusCode::NOT_FOUND));
+    }
+    write_reach(&mut tx, id, &p).await?;
+    tx.commit().await?;
+    activity.log("gate-routing:gateway.update", json!({ "uuid": id, "token_changed": token.is_some() })).await;
+    reconciler::kick();
+    ApiResponse::new_serialized(json!({})).ok()
+}
+
+async fn delete_gateway(
+    state: GetState,
+    permissions: GetPermissionManager,
+    activity: GetAdminActivityLogger,
+    Path(id): Path<Uuid>,
+) -> ApiResponseResult {
+    permissions.has_admin_permission(INFRA)?;
+    sqlx::query("DELETE FROM gate_gateways WHERE uuid = $1").bind(id).execute(state.database.write()).await.map_err(map_unique)?;
+    activity.log("gate-routing:gateway.delete", json!({ "uuid": id })).await;
+    reconciler::kick();
+    ApiResponse::new_serialized(json!({})).ok()
+}
+
+async fn probe_gateway(state: GetState, permissions: GetPermissionManager, Path(id): Path<Uuid>) -> ApiResponseResult {
+    permissions.has_admin_permission(INFRA)?;
+    ApiResponse::new_serialized(probe_and_store(&state, id).await?).ok()
+}
+
+/// Live routes next to what this gateway would get on the next pass.
+async fn diff_gateway(state: GetState, permissions: GetPermissionManager, Path(id): Path<Uuid>) -> ApiResponseResult {
+    permissions.has_admin_permission(READ)?;
+    let db = state.database.read();
+    let name: (String,) = sqlx::query_as("SELECT name FROM gate_gateways WHERE uuid = $1")
+        .bind(id)
+        .fetch_optional(db)
+        .await?
+        .ok_or_else(|| bad("gateway not found"))?;
+    let (token, general) = settings::load(&state).await?;
+    let panel = db::panel_snapshot(db).await?;
+    let mut loaded = db::topology(db).await?;
+    let clients = reconciler::gate_clients(&state, &loaded.gateways).await;
+    let cf = reconciler::cloudflare(&token, &general);
+    let input = gate_sync::SyncInput {
+        panel: &panel,
+        settings: &general.render,
+        clients: &clients,
+        cloudflare: cf.as_ref(),
+        persist: general.persist,
+        dry_run: true,
+    };
+    let (report, live) = gate_sync::sync(&mut loaded.topo, &mut loaded.memory, input).await;
+    let outcome = report.gateways.get(&name.0);
+    let live_routes = match live.get(&name.0) {
+        Some(Ok(l)) => json!(l.routes),
+        Some(Err(e)) => json!({ "error": e }),
+        None => json!(null),
+    };
+    let desired: Vec<LiteRoute> = outcome.map(|o| o.desired.clone()).unwrap_or_default();
+    ApiResponse::new_serialized(json!({
+        "gateway": name.0,
+        "outcome": outcome,
+        "blocked": report.blocked,
+        "live": live_routes,
+        "desired": desired,
+    }))
+    .ok()
+}
+
+#[derive(Deserialize)]
+struct ModePayload {
+    mode: String,
+}
+
+/// observe → managed takes over the gateway's whole `lite.routes` list.
+async fn set_gateway_mode(
+    state: GetState,
+    permissions: GetPermissionManager,
+    activity: GetAdminActivityLogger,
+    Path(id): Path<Uuid>,
+    shared::Payload(p): shared::Payload<ModePayload>,
+) -> ApiResponseResult {
+    permissions.has_admin_permission(INFRA)?;
+    if p.mode != "observe" && p.mode != "managed" {
+        return Err(bad("mode must be observe or managed"));
+    }
+    sqlx::query("UPDATE gate_gateways SET mode = $2 WHERE uuid = $1").bind(id).bind(&p.mode).execute(state.database.write()).await?;
+    activity.log("gate-routing:gateway.mode", json!({ "uuid": id, "mode": p.mode })).await;
+    reconciler::kick();
+    ApiResponse::new_serialized(json!({})).ok()
+}
+
+// ---- graph ---------------------------------------------------------------
+
+/// Graph errors of the topology as stored (using the last probe results).
+async fn graph_errors(db: &sqlx::PgPool) -> Result<Vec<String>, anyhow::Error> {
+    let loaded = db::topology(db).await?;
+    Ok(gate_routing_core::graph::validate(&loaded.topo)
+        .into_iter()
+        .filter(|i| i.severity == gate_routing_core::graph::Severity::Error)
+        // gateways that were never probed are reported on the status page
+        .filter(|i| !i.to_string().contains("not probed yet"))
+        .map(|i| i.to_string())
+        .collect())
+}
+
+async fn list_links(state: GetState, permissions: GetPermissionManager) -> ApiResponseResult {
+    permissions.has_admin_permission(READ)?;
+    ApiResponse::new_serialized(db::links(state.database.read()).await?).ok()
+}
+
+#[derive(Deserialize)]
+struct LinkPayload {
+    from_gateway: Uuid,
+    to_gateway: Uuid,
+    #[serde(default)]
+    priority: i32,
+}
+
+/// Replaces every link. Refused when the result breaks a graph rule (cycles,
+/// D14 links into direct-mode gateways, untrusted upstream egress IPs).
+async fn put_links(
+    state: GetState,
+    permissions: GetPermissionManager,
+    activity: GetAdminActivityLogger,
+    shared::Payload(links): shared::Payload<Vec<LinkPayload>>,
+) -> ApiResponseResult {
+    permissions.has_admin_permission(INFRA)?;
+    let db = state.database.write();
+    let before = db::links(db).await?;
+    let mut tx = db.begin().await?;
+    sqlx::query("DELETE FROM gate_links").execute(&mut *tx).await?;
+    for l in &links {
+        sqlx::query("INSERT INTO gate_links (from_gateway, to_gateway, priority) VALUES ($1, $2, $3)")
+            .bind(l.from_gateway)
+            .bind(l.to_gateway)
+            .bind(l.priority)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| match &e {
+                sqlx::Error::Database(d) if d.is_unique_violation() => bad("duplicate link"),
+                sqlx::Error::Database(d) if d.is_check_violation() => bad("a gateway cannot link to itself"),
+                sqlx::Error::Database(d) if d.is_foreign_key_violation() => bad("unknown gateway"),
+                _ => e.into(),
+            })?;
+    }
+    tx.commit().await?;
+    let errors = graph_errors(db).await?;
+    if !errors.is_empty() {
+        // restore the previous links
+        let mut tx = db.begin().await?;
+        sqlx::query("DELETE FROM gate_links").execute(&mut *tx).await?;
+        for l in &before {
+            sqlx::query("INSERT INTO gate_links (from_gateway, to_gateway, priority) VALUES ($1, $2, $3)")
+                .bind(l.from_gateway)
+                .bind(l.to_gateway)
+                .bind(l.priority)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        return Err(ApiResponse::errors(errors));
+    }
+    activity.log("gate-routing:links.update", json!({ "count": links.len() })).await;
+    reconciler::kick();
+    ApiResponse::new_serialized(json!({})).ok()
+}
+
+async fn list_targets(state: GetState, permissions: GetPermissionManager) -> ApiResponseResult {
+    permissions.has_admin_permission(READ)?;
+    ApiResponse::new_serialized(db::targets(state.database.read()).await?).ok()
+}
+
+#[derive(Deserialize)]
+struct TargetPayload {
+    name: String,
+    gateways: Vec<Uuid>,
+}
+
+async fn write_target_gateways(tx: &mut sqlx::PgConnection, id: Uuid, gateways: &[Uuid]) -> Result<(), ApiResponse> {
+    sqlx::query("DELETE FROM gate_edge_target_gateways WHERE target_uuid = $1").bind(id).execute(&mut *tx).await?;
+    for g in gateways {
+        sqlx::query("INSERT INTO gate_edge_target_gateways (target_uuid, gateway_uuid) VALUES ($1, $2)")
+            .bind(id)
+            .bind(g)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| match &e {
+                sqlx::Error::Database(d) if d.is_foreign_key_violation() => bad("unknown gateway"),
+                _ => e.into(),
+            })?;
+    }
+    Ok(())
+}
+
+fn normalize_target(name: &str) -> Result<String, ApiResponse> {
+    gate_routing_core::hostname::normalize_hostname(name, &[]).map_err(|e| bad(format!("name: {e}")))
+}
+
+async fn create_target(
+    state: GetState,
+    permissions: GetPermissionManager,
+    activity: GetAdminActivityLogger,
+    shared::Payload(p): shared::Payload<TargetPayload>,
+) -> ApiResponseResult {
+    permissions.has_admin_permission(INFRA)?;
+    let name = normalize_target(&p.name)?;
+    let mut tx = state.database.write().begin().await?;
+    let (id,): (Uuid,) = sqlx::query_as("INSERT INTO gate_edge_targets (name) VALUES ($1) RETURNING uuid")
+        .bind(&name)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(map_unique)?;
+    write_target_gateways(&mut tx, id, &p.gateways).await?;
+    tx.commit().await?;
+    activity.log("gate-routing:target.create", json!({ "uuid": id, "name": name })).await;
+    reconciler::kick();
+    ApiResponse::new_serialized(json!({ "uuid": id })).ok()
+}
+
+async fn update_target(
+    state: GetState,
+    permissions: GetPermissionManager,
+    activity: GetAdminActivityLogger,
+    Path(id): Path<Uuid>,
+    shared::Payload(p): shared::Payload<TargetPayload>,
+) -> ApiResponseResult {
+    permissions.has_admin_permission(INFRA)?;
+    let name = normalize_target(&p.name)?;
+    let mut tx = state.database.write().begin().await?;
+    sqlx::query("UPDATE gate_edge_targets SET name = $2 WHERE uuid = $1")
+        .bind(id)
+        .bind(&name)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_unique)?;
+    write_target_gateways(&mut tx, id, &p.gateways).await?;
+    tx.commit().await?;
+    activity.log("gate-routing:target.update", json!({ "uuid": id, "name": name })).await;
+    reconciler::kick();
+    ApiResponse::new_serialized(json!({})).ok()
+}
+
+async fn delete_target(
+    state: GetState,
+    permissions: GetPermissionManager,
+    activity: GetAdminActivityLogger,
+    Path(id): Path<Uuid>,
+) -> ApiResponseResult {
+    permissions.has_admin_permission(INFRA)?;
+    sqlx::query("DELETE FROM gate_edge_targets WHERE uuid = $1")
+        .bind(id)
+        .execute(state.database.write())
+        .await
+        .map_err(|e| match &e {
+            sqlx::Error::Database(d) if d.is_foreign_key_violation() => bad("target is still used by a zone or hostname"),
+            _ => e.into(),
+        })?;
+    activity.log("gate-routing:target.delete", json!({ "uuid": id })).await;
+    reconciler::kick();
+    ApiResponse::new_serialized(json!({})).ok()
+}
+
+async fn list_zones(state: GetState, permissions: GetPermissionManager) -> ApiResponseResult {
+    permissions.has_admin_permission(READ)?;
+    ApiResponse::new_serialized(db::zones(state.database.read()).await?).ok()
+}
+
+#[derive(Deserialize)]
+struct ZonePayload {
+    name: String,
+    /// Looked up from the name's apex through the Cloudflare API when empty.
+    #[serde(default)]
+    cf_zone_id: String,
+    default_target_uuid: Uuid,
+    #[serde(default)]
+    is_default: bool,
+}
+
+async fn create_zone(
+    state: GetState,
+    permissions: GetPermissionManager,
+    activity: GetAdminActivityLogger,
+    shared::Payload(p): shared::Payload<ZonePayload>,
+) -> ApiResponseResult {
+    permissions.has_admin_permission(INFRA)?;
+    let name = normalize_target(&p.name)?;
+    let mut zone_id = p.cf_zone_id.trim().to_string();
+    if zone_id.is_empty() {
+        let (token, general) = settings::load(&state).await?;
+        let cf = reconciler::cloudflare(&token, &general).ok_or_else(|| bad("set the Cloudflare API token first, or enter the zone id"))?;
+        // try the name itself, then each parent, until Cloudflare knows the zone
+        let labels: Vec<&str> = name.split('.').collect();
+        for i in 0..labels.len().saturating_sub(1) {
+            let candidate = labels[i..].join(".");
+            if let Ok(Some(z)) = cf.find_zone(&candidate).await {
+                zone_id = z.id;
+                break;
+            }
+        }
+        if zone_id.is_empty() {
+            return Err(bad(format!("Cloudflare has no zone containing {name}")));
+        }
+    }
+    let mut tx = state.database.write().begin().await?;
+    if p.is_default {
+        sqlx::query("UPDATE gate_zones SET is_default = false").execute(&mut *tx).await?;
+    }
+    sqlx::query("INSERT INTO gate_zones (name, cf_zone_id, default_target_uuid, is_default) VALUES ($1, $2, $3, $4)")
+        .bind(&name)
+        .bind(&zone_id)
+        .bind(p.default_target_uuid)
+        .bind(p.is_default)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| match &e {
+            sqlx::Error::Database(d) if d.is_unique_violation() => bad("zone already exists"),
+            sqlx::Error::Database(d) if d.is_foreign_key_violation() => bad("unknown edge target"),
+            _ => e.into(),
+        })?;
+    tx.commit().await?;
+    activity.log("gate-routing:zone.create", json!({ "name": name, "cf_zone_id": zone_id })).await;
+    reconciler::kick();
+    ApiResponse::new_serialized(json!({ "name": name, "cf_zone_id": zone_id })).ok()
+}
+
+async fn delete_zone(
+    state: GetState,
+    permissions: GetPermissionManager,
+    activity: GetAdminActivityLogger,
+    Path(name): Path<String>,
+) -> ApiResponseResult {
+    permissions.has_admin_permission(INFRA)?;
+    sqlx::query("DELETE FROM gate_zones WHERE name = $1").bind(&name).execute(state.database.write()).await?;
+    activity.log("gate-routing:zone.delete", json!({ "name": name })).await;
+    reconciler::kick();
+    ApiResponse::new_serialized(json!({})).ok()
+}
+
+// ---- nodes & servers -----------------------------------------------------
+
+async fn list_nodes(state: GetState, permissions: GetPermissionManager) -> ApiResponseResult {
+    permissions.has_admin_permission(READ)?;
+    let rows: Vec<(Uuid, String, Uuid, String, Option<String>)> = sqlx::query_as(
+        "SELECT n.uuid, n.name, n.location_uuid, l.name, n.gate_backend_host FROM nodes n \
+         JOIN locations l ON l.uuid = n.location_uuid ORDER BY n.name",
+    )
+    .fetch_all(state.database.read())
+    .await?;
+    let out: Vec<_> = rows
+        .into_iter()
+        .map(|(uuid, name, location_uuid, location, host)| {
+            json!({ "uuid": uuid, "name": name, "location_uuid": location_uuid, "location": location, "gate_backend_host": host })
+        })
+        .collect();
+    ApiResponse::new_serialized(out).ok()
+}
+
+#[derive(Deserialize)]
+struct NodePayload {
+    gate_backend_host: Option<String>,
+}
+
+/// Address gateways dial for this node's allocations (when its allocation
+/// IPs are not reachable from the gateways, e.g. 0.0.0.0 or a private LAN).
+async fn update_node(
+    state: GetState,
+    permissions: GetPermissionManager,
+    activity: GetAdminActivityLogger,
+    Path(id): Path<Uuid>,
+    shared::Payload(p): shared::Payload<NodePayload>,
+) -> ApiResponseResult {
+    permissions.has_admin_permission(INFRA)?;
+    let host = p.gate_backend_host.map(|h| h.trim().to_string()).filter(|h| !h.is_empty());
+    if let Some(h) = &host {
+        if h.contains(char::is_whitespace) || h.contains('/') || h.len() > 255 {
+            return Err(bad("gate_backend_host must be a hostname or IP address"));
+        }
+    }
+    sqlx::query("UPDATE nodes SET gate_backend_host = $2 WHERE uuid = $1").bind(id).bind(&host).execute(state.database.write()).await?;
+    activity.log("gate-routing:node.update", json!({ "uuid": id, "gate_backend_host": host })).await;
+    reconciler::kick();
+    ApiResponse::new_serialized(json!({})).ok()
+}
+
+#[derive(Deserialize)]
+struct SearchQuery {
+    search: Option<String>,
+    server: Option<Uuid>,
+}
+
+async fn list_servers(state: GetState, permissions: GetPermissionManager, Query(q): Query<SearchQuery>) -> ApiResponseResult {
+    permissions.has_admin_permission(READ)?;
+    let search = q.search.filter(|s| !s.is_empty());
+    let rows: Vec<(Uuid, String, String, i32, i64, bool)> = sqlx::query_as(
+        "SELECT s.uuid, s.name, lpad(to_hex(s.uuid_short), 8, '0'), s.gate_hostname_limit, \
+         (SELECT count(*) FROM gate_hostnames h WHERE h.server_uuid = s.uuid), \
+         EXISTS (SELECT 1 FROM gate_pending_hostnames p WHERE p.server_uuid = s.uuid) \
+         FROM servers s WHERE $1::text IS NULL OR s.name ILIKE '%' || $1 || '%' \
+         OR lpad(to_hex(s.uuid_short), 8, '0') = lower($1) OR s.uuid::text = lower($1) ORDER BY s.name LIMIT 100",
+    )
+    .bind(search)
+    .fetch_all(state.database.read())
+    .await?;
+    let allocs: Vec<(Uuid, Uuid, String, i32, bool)> = sqlx::query_as(
+        "SELECT sa.server_uuid, na.uuid, host(na.ip), na.port, COALESCE(s.allocation_uuid = sa.uuid, false) FROM server_allocations sa \
+         JOIN node_allocations na ON na.uuid = sa.allocation_uuid JOIN servers s ON s.uuid = sa.server_uuid",
+    )
+    .fetch_all(state.database.read())
+    .await?;
+    let out: Vec<_> = rows
+        .into_iter()
+        .map(|(uuid, name, short, limit, used, pending)| {
+            let a: Vec<_> = allocs
+                .iter()
+                .filter(|x| x.0 == uuid)
+                .map(|x| json!({ "uuid": x.1, "ip": x.2, "port": x.3, "primary": x.4 }))
+                .collect();
+            json!({ "uuid": uuid, "name": name, "uuid_short": short, "hostname_limit": limit, "hostnames": used, "pending": pending, "allocations": a })
+        })
+        .collect();
+    ApiResponse::new_serialized(out).ok()
+}
+
+#[derive(Deserialize)]
+struct LimitPayload {
+    limit: i32,
+}
+
+async fn set_limit(
+    state: GetState,
+    permissions: GetPermissionManager,
+    activity: GetAdminActivityLogger,
+    Path(id): Path<Uuid>,
+    shared::Payload(p): shared::Payload<LimitPayload>,
+) -> ApiResponseResult {
+    permissions.has_admin_permission(MANAGE)?;
+    if !(0..=64).contains(&p.limit) {
+        return Err(bad("limit must be between 0 and 64"));
+    }
+    sqlx::query("UPDATE servers SET gate_hostname_limit = $2 WHERE uuid = $1").bind(id).bind(p.limit).execute(state.database.write()).await?;
+    activity.log("server:hostname-limit.update", json!({ "server": id, "limit": p.limit })).await;
+    ApiResponse::new_serialized(json!({})).ok()
+}
+
+// ---- hostnames -----------------------------------------------------------
+
+async fn list_hostnames(state: GetState, permissions: GetPermissionManager, Query(q): Query<SearchQuery>) -> ApiResponseResult {
+    permissions.has_admin_permission(READ)?;
+    let search = q.search.filter(|s| !s.is_empty());
+    let rows = db::hostnames(state.database.read(), q.server, search.as_deref()).await?;
+    let live: BTreeSet<String> = reconciler::last_pass().and_then(|l| l.report).map(|r| r.live_hostnames).unwrap_or_default();
+    let out: Vec<_> = rows
+        .into_iter()
+        .map(|h| {
+            let is_live = live.contains(&h.hostname);
+            let mut v = serde_json::to_value(h).unwrap_or_default();
+            v["live"] = json!(is_live);
+            v
+        })
+        .collect();
+    ApiResponse::new_serialized(out).ok()
+}
+
+#[derive(Deserialize)]
+struct HostnamePayload {
+    server: Uuid,
+    hostname: String,
+    target_uuid: Option<Uuid>,
+    allocation_uuid: Option<Uuid>,
+    #[serde(default)]
+    route_overrides: RouteOverrides,
+}
+
+async fn create_hostname(
+    state: GetState,
+    permissions: GetPermissionManager,
+    activity: GetAdminActivityLogger,
+    shared::Payload(p): shared::Payload<HostnamePayload>,
+) -> ApiResponseResult {
+    permissions.has_admin_permission(MANAGE)?;
+    let (_, general) = settings::load(&state).await?;
+    let id = hostnames::create(
+        state.database.write(),
+        &general.render.reserved_names,
+        hostnames::NewHostname {
+            server: p.server,
+            hostname: p.hostname.clone(),
+            target: p.target_uuid,
+            allocation: p.allocation_uuid,
+            overrides: p.route_overrides,
+            source: "admin",
+            adopt_dns: false,
+        },
+    )
+    .await?;
+    activity.log("server:hostname.create", json!({ "server": p.server, "uuid": id, "hostname": p.hostname })).await;
+    reconciler::kick();
+    ApiResponse::new_serialized(json!({ "uuid": id })).ok()
+}
+
+#[derive(Deserialize)]
+struct HostnameUpdate {
+    target_uuid: Option<Uuid>,
+    /// Pin to an allocation; `follow_primary: true` unpins.
+    allocation_uuid: Option<Uuid>,
+    #[serde(default)]
+    follow_primary: bool,
+    route_overrides: Option<RouteOverrides>,
+}
+
+async fn update_hostname(
+    state: GetState,
+    permissions: GetPermissionManager,
+    activity: GetAdminActivityLogger,
+    Path(id): Path<Uuid>,
+    shared::Payload(p): shared::Payload<HostnameUpdate>,
+) -> ApiResponseResult {
+    permissions.has_admin_permission(MANAGE)?;
+    let db = state.database.write();
+    let h = db::hostname(db, id).await?.ok_or_else(|| bad("hostname not found"))?;
+    if let Some(a) = p.allocation_uuid {
+        let owned: Option<(i64,)> =
+            sqlx::query_as("SELECT 1::bigint FROM server_allocations WHERE server_uuid = $1 AND allocation_uuid = $2")
+                .bind(h.server_uuid)
+                .bind(a)
+                .fetch_optional(db)
+                .await?;
+        if owned.is_none() {
+            return Err(bad("allocation does not belong to this server"));
+        }
+    }
+    let allocation = if p.follow_primary { None } else { p.allocation_uuid.or(h.allocation_uuid) };
+    let overrides = match p.route_overrides {
+        Some(o) => serde_json::to_value(o)?,
+        None => h.route_overrides.clone(),
+    };
+    sqlx::query("UPDATE gate_hostnames SET target_uuid = $2, allocation_uuid = $3, route_overrides = $4 WHERE uuid = $1")
+        .bind(id)
+        .bind(p.target_uuid.unwrap_or(h.target_uuid))
+        .bind(allocation)
+        .bind(overrides)
+        .execute(db)
+        .await
+        .map_err(|e| match &e {
+            sqlx::Error::Database(d) if d.is_foreign_key_violation() => bad("unknown edge target"),
+            _ => e.into(),
+        })?;
+    activity.log("server:hostname.update", json!({ "server": h.server_uuid, "uuid": id, "hostname": h.hostname })).await;
+    reconciler::kick();
+    ApiResponse::new_serialized(json!({})).ok()
+}
+
+async fn delete_hostname(
+    state: GetState,
+    permissions: GetPermissionManager,
+    activity: GetAdminActivityLogger,
+    Path(id): Path<Uuid>,
+) -> ApiResponseResult {
+    permissions.has_admin_permission(MANAGE)?;
+    let db = state.database.write();
+    let h = db::hostname(db, id).await?.ok_or_else(|| bad("hostname not found"))?;
+    sqlx::query("DELETE FROM gate_hostnames WHERE uuid = $1").bind(id).execute(db).await?;
+    activity.log("server:hostname.delete", json!({ "server": h.server_uuid, "uuid": id, "hostname": h.hostname })).await;
+    reconciler::kick();
+    ApiResponse::new_serialized(json!({})).ok()
+}
+
+// ---- pending queue & setup ----------------------------------------------
+
+async fn list_pending(state: GetState, permissions: GetPermissionManager) -> ApiResponseResult {
+    permissions.has_admin_permission(READ)?;
+    let db = state.database.read();
+    let zone = db::zones(db).await?.into_iter().max_by_key(|z| z.is_default).map(|z| z.name);
+    let out: Vec<_> = db::pending(db)
+        .await?
+        .into_iter()
+        .map(|p| {
+            let would = zone.as_ref().map(|z| gate_routing_core::hostname::hostname_in_zone(&p.uuid_short, z));
+            let mut v = serde_json::to_value(p).unwrap_or_default();
+            v["would_generate"] = json!(would);
+            v
+        })
+        .collect();
+    ApiResponse::new_serialized(out).ok()
+}
+
+async fn generate_pending(
+    state: GetState,
+    permissions: GetPermissionManager,
+    activity: GetAdminActivityLogger,
+    Path(server): Path<Uuid>,
+) -> ApiResponseResult {
+    permissions.has_admin_permission(MANAGE)?;
+    let (_, general) = settings::load(&state).await?;
+    let id = hostnames::generate(state.database.write(), &general.render.reserved_names, server).await?;
+    activity.log("server:hostname.generate", json!({ "server": server, "uuid": id })).await;
+    reconciler::kick();
+    ApiResponse::new_serialized(json!({ "uuid": id })).ok()
+}
+
+async fn set_setup_state(state: &State, value: &str) -> Result<(), anyhow::Error> {
+    let mut s = state.settings.get_mut().await?;
+    let ext: &mut settings::ExtensionSettingsData = s.find_mut_extension_settings()?;
+    ext.general.setup_state = value.to_string();
+    s.save().await?;
+    Ok(())
+}
+
+/// D10: start from scratch; existing servers wait for an admin.
+async fn setup_scratch(state: GetState, permissions: GetPermissionManager, activity: GetAdminActivityLogger) -> ApiResponseResult {
+    permissions.has_admin_permission(INFRA)?;
+    let queued = hostnames::queue_unassigned(state.database.write()).await?;
+    set_setup_state(&state, "done").await?;
+    activity.log("gate-routing:setup.scratch", json!({ "queued": queued })).await;
+    ApiResponse::new_serialized(json!({ "queued": queued })).ok()
+}
+
+/// Classifies the live routes of every gateway (D10 import).
+async fn scan(state: &State) -> Result<(gate_routing_core::import::ImportPlan, Vec<String>, BTreeMap<String, Uuid>), anyhow::Error> {
+    let db = state.database.read();
+    let panel = db::panel_snapshot(db).await?;
+    let mut loaded = db::topology(db).await?;
+    let clients = reconciler::gate_clients(state, &loaded.gateways).await;
+    let live = gate_sync::probe(&mut loaded.topo, &clients, &loaded.memory).await;
+    let mut warnings = Vec::new();
+    let mut routes: BTreeMap<String, Vec<LiteRoute>> = BTreeMap::new();
+    for g in &loaded.topo.gateways {
+        match live.get(&g.name) {
+            Some(Ok(l)) => {
+                routes.insert(g.name.clone(), l.routes.clone());
+            }
+            Some(Err(e)) => warnings.push(format!("{} unreachable, skipped: {e}", g.name)),
+            None => {}
+        }
+    }
+    // backends given as DNS names are resolved with the panel's resolver
+    let mut cache: BTreeMap<String, Vec<std::net::IpAddr>> = BTreeMap::new();
+    for r in routes.values().flatten() {
+        for b in &r.backend {
+            if let Some((h, _)) = b.rsplit_once(':') {
+                let h = h.trim_matches(|c| c == '[' || c == ']').to_ascii_lowercase();
+                if h.parse::<std::net::IpAddr>().is_err() && !cache.contains_key(&h) {
+                    let ips = tokio::net::lookup_host((h.as_str(), 0)).await.map(|i| i.map(|a| a.ip()).collect()).unwrap_or_default();
+                    cache.insert(h, ips);
+                }
+            }
+        }
+    }
+    let resolver = |h: &str| cache.get(&h.to_ascii_lowercase()).cloned().unwrap_or_default();
+    let gr: Vec<GatewayRoutes> = routes.iter().map(|(g, r)| GatewayRoutes { gateway: g, routes: r }).collect();
+    let plan = classify(&loaded.topo, &panel, &gr, &resolver);
+    let gateway_ids = loaded.gateways.iter().map(|g| (g.name.clone(), g.uuid)).collect();
+    Ok((plan, warnings, gateway_ids))
+}
+
+async fn import_scan(state: GetState, permissions: GetPermissionManager) -> ApiResponseResult {
+    permissions.has_admin_permission(INFRA)?;
+    let (plan, warnings, _) = scan(&state).await?;
+    let seen: BTreeSet<Uuid> = plan.hostnames.iter().map(|h| h.server).collect();
+    let unmatched: Vec<(String,)> = sqlx::query_as("SELECT name FROM servers WHERE NOT (uuid = ANY($1)) ORDER BY name")
+        .bind(seen.into_iter().collect::<Vec<_>>())
+        .fetch_all(state.database.read())
+        .await?;
+    ApiResponse::new_serialized(json!({
+        "committable": plan.is_committable(),
+        "plan": plan,
+        "warnings": warnings,
+        "servers_without_hostname": unmatched.into_iter().map(|x| x.0).collect::<Vec<_>>(),
+    }))
+    .ok()
+}
+
+#[derive(Deserialize)]
+struct CommitPayload {
+    /// Commit even with blocked rows; those routes are dropped from the
+    /// gateways once they are switched to managed.
+    #[serde(default)]
+    force: bool,
+}
+
+async fn import_commit(
+    state: GetState,
+    permissions: GetPermissionManager,
+    activity: GetAdminActivityLogger,
+    shared::Payload(p): shared::Payload<CommitPayload>,
+) -> ApiResponseResult {
+    permissions.has_admin_permission(INFRA)?;
+    // re-scan instead of trusting a table the browser sends back
+    let (plan, _, gateway_ids) = scan(&state).await?;
+    if !plan.is_committable() && !p.force {
+        return Err(bad("blocked rows would be dropped from the gateways once managed; fix the live setup or commit with force"));
+    }
+    let db = state.database.write();
+    let target_ids: BTreeMap<String, Uuid> = db::targets(db).await?.into_iter().map(|t| (t.name, t.uuid)).collect();
+    let mut tx = db.begin().await?;
+    let mut imported = 0;
+    for h in &plan.hostnames {
+        let Some(target) = target_ids.get(&h.target) else { continue };
+        let r = sqlx::query(
+            "INSERT INTO gate_hostnames (server_uuid, hostname, source, target_uuid, allocation_uuid, route_overrides, adopt_dns) \
+             VALUES ($1, $2, 'imported', $3, $4, $5, true) ON CONFLICT (hostname) DO NOTHING",
+        )
+        .bind(h.server)
+        .bind(&h.hostname)
+        .bind(target)
+        .bind(h.allocation)
+        .bind(serde_json::to_value(&h.overrides)?)
+        .execute(&mut *tx)
+        .await?;
+        imported += r.rows_affected();
+    }
+    // an imported setup may give a server more hostnames than the default limit
+    sqlx::query(
+        "UPDATE servers s SET gate_hostname_limit = c.n FROM \
+         (SELECT server_uuid, count(*)::int AS n FROM gate_hostnames GROUP BY server_uuid) c \
+         WHERE c.server_uuid = s.uuid AND s.gate_hostname_limit < c.n",
+    )
+    .execute(&mut *tx)
+    .await?;
+    for (gw, rows) in &plan.statics {
+        let Some(id) = gateway_ids.get(gw) else { continue };
+        sqlx::query("DELETE FROM gate_static_routes WHERE gateway_uuid = $1").bind(id).execute(&mut *tx).await?;
+        for (i, r) in rows.iter().enumerate() {
+            sqlx::query("INSERT INTO gate_static_routes (gateway_uuid, position, route, source) VALUES ($1, $2, $3, 'imported')")
+                .bind(id)
+                .bind(i as i32)
+                .bind(serde_json::to_value(&r.route)?)
+                .execute(&mut *tx)
+                .await?;
+        }
+    }
+    for (gw, route) in &plan.catch_alls {
+        let Some(id) = gateway_ids.get(gw) else { continue };
+        sqlx::query("INSERT INTO gate_catch_alls (gateway_uuid, route) VALUES ($1, $2) ON CONFLICT (gateway_uuid) DO UPDATE SET route = $2")
+            .bind(id)
+            .bind(serde_json::to_value(route)?)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    // servers the import did not match wait for an admin (D10)
+    let queued = hostnames::queue_unassigned(db).await?;
+    set_setup_state(&state, "done").await?;
+    activity
+        .log("gate-routing:setup.import", json!({ "hostnames": imported, "forced": p.force, "queued": queued }))
+        .await;
+    reconciler::kick();
+    ApiResponse::new_serialized(json!({ "hostnames": imported, "queued": queued })).ok()
+}

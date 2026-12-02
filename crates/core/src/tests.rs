@@ -289,3 +289,7 @@ fn import_resolves_hostname_backends() {
     assert_eq!(plan.hostnames.len(), 1);
     assert_eq!(plan.hostnames[0].server, S_SKY);
 }
+
+fn hostname_id(hostname: &str) -> Uuid {
+    Uuid::new_v5(&Uuid::from_u128(0x6a4f_0c7e_3b1d_4e7a_9c2f_5d8b_1e3a_7c90), hostname.as_bytes())
+}

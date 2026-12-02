@@ -1,0 +1,31 @@
+[package]
+name = "dev_felix920506_gaterouting"
+description = "Hostname routing for Minecraft servers through Gate Lite gateways, with Cloudflare DNS."
+authors = ["felix920506"]
+version = "0.1.0"
+edition = { workspace = true }
+
+[dependencies]
+shared = { workspace = true }
+async-trait = { workspace = true }
+tracing = { workspace = true }
+anyhow = { workspace = true }
+axum = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sqlx = { workspace = true }
+tokio = { workspace = true }
+uuid = { workspace = true }
+chrono = { workspace = true }
+compact_str = { workspace = true }
+indexmap = { workspace = true }
+garde = { workspace = true }
+utoipa = { workspace = true }
+utoipa-axum = { workspace = true }
+
+# Shared with the gatectl prototype; vendored into backend/vendor by
+# scripts/package-extension.sh.
+gate-routing-core = { path = "vendor/gate-routing-core" }
+gate-client = { path = "vendor/gate-client" }
+cloudflare-dns = { path = "vendor/cloudflare-dns" }
+gate-sync = { path = "vendor/gate-sync" }

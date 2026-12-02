@@ -22,6 +22,8 @@ echo 'state_file: /lab/.run/import-state.json' >> .run/gatectl-import.yaml
 case "${1:-scan}" in
   scan)
     CFG=/lab/.run/gatectl-import.yaml
+    # also empties the extension's tables, so it does not manage the gateways
+    ./lab.sh up >/dev/null
     rm -f .run/import-state.json
     for f in legacy/*.yml; do n=$(basename "$f" .yml); cp "$f" ".run/gates/$n/config.yml"; done
     compose restart gw-in-1 gw-in-2 gw-in-3 gw-fra-a gw-fra-b >/dev/null 2>&1

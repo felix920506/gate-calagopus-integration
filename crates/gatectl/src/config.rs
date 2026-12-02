@@ -204,3 +204,10 @@ impl Config {
         })
     }
 }
+
+/// Deterministic hostname id (used as the DNS ownership tag) for hostnames
+/// defined in a config file rather than a database.
+pub fn hostname_id(hostname: &str) -> Uuid {
+    const NS: Uuid = Uuid::from_u128(0x6a4f_0c7e_3b1d_4e7a_9c2f_5d8b_1e3a_7c90);
+    Uuid::new_v5(&NS, hostname.to_ascii_lowercase().as_bytes())
+}

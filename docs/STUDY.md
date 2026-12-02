@@ -234,7 +234,7 @@ There are no user mutation endpoints.
 - **Limit:** a new hostname must fit within `hostname_limit`.
 - **Routing:** it passes the §5.5 reachability and shadowing checks.
 
-## 7. Calagopus extension `com.<author>.gate_routing`
+## 7. Calagopus extension `dev.felix920506.gaterouting` (as built: see §16 for differences)
 
 ### 7.1 Settings
 
@@ -513,3 +513,27 @@ The prototype (`crates/`, `lab/`, see `PROTOTYPE.md`) ran against Gate v0.83.4, 
 | F8 | `persist: true` rewrites the gateway's config file in expanded form. | Documented for operators (§3). |
 | F9 | Import of a legacy setup worked: multi-host routes were split, case normalised, globs and unknown backends kept as static routes, and shadowed routes flagged. DNS: CNAMEs adopted, A records converted atomically, foreign records reported as conflicts, edge records untouched. | Confirms §4.2. Still missing: prompting to raise `hostname_limit` when a server imports more hostnames than its limit (e.g. `creative` + `build`). |
 | F10 | Failover through the second inner gateway works. The steady state is about 3.5 s with the default `connectionTimeout`. | Recommend `connectionTimeout: 1-2s` on ingress gateways. Measure on real hosts (§14). |
+
+## 16. Extension findings (2026-12-02)
+
+The extension (`extension/`, see `PROTOTYPE.md`) is installed through the panel's own `:heavy` image (1.2.11) and passes 58/58 checks in `lab/ext-e2e.sh`. The gatectl scenario still passes 32/32 against the same panel. Differences from §7:
+
+- **Package name:** `dev.felix920506.gaterouting`. Calagopus requires `<tld>.<author>.<name>`, and the name segment allows no underscores.
+- **Columns:**
+  - `servers.gate_hostname_limit` is prefixed to avoid clashing with other extensions; the API field is still `feature_limits.hostnames`.
+  - Gateway tokens are stored as panel-encrypted base64 text.
+  - The inbound mode lives inside `detected` rather than in its own column.
+  - Zones get `is_default`, which picks the zone for generated names.
+  - Hostnames have no `zone_name`; the zone is resolved when rendering.
+  - Catch-alls have their own table.
+- **Admin API:** registered as plain routes under `/api/admin/gate-routing/`, outside the OpenAPI document.
+
+| # | Finding | Consequence / change made |
+|---|---|---|
+| F11 | An extension compiles inside the panel's Cargo workspace, so its dependencies' features unify with the panel's. `uuid/v5` (used only to derive ids for gatectl's YAML hostnames) made Cargo rebuild `uuid` and everything above it: `shared`, `mongodb`, the AWS SDK. That turns a 2-minute install into a long rebuild. | v5 moved out of the shared crates into gatectl. Extensions should add no features to crates the panel already uses; `cargo tree -e features -i <crate>` inside the heavy image shows who enables what. `ipnet/serde` was already enabled by the panel. |
+| F12 | sqlx 0.9 rejects non-literal SQL at compile time (`SqlSafeStr`). | Shared query fragments are a `macro_rules!` literal joined with `concat!`. |
+| F13 | reqwest 0.13 loads the platform CA store when a client is built, and `build()` fails without one. Slim images have none. `GateClient::new` panics on that failure, and a panic in a panel background task stops it until restart. | The lab mounts the host CA store into its tool containers; the heavy image has certificates. Making the client constructors fallible is a follow-up. |
+| F14 | The panel caches settings for 60 s and writes the whole cached set back on the next save. Settings rows changed directly in the DB can be overwritten. | The lab seed deletes the extension's settings rows and `ext-e2e.sh` restarts the panel afterwards. |
+| F15 | The panel's client-server middleware answers 409 for suspended or installing servers. | The users' Hostnames page is unavailable while a server is suspended, which matches the rest of the server pages. |
+| F16 | The heavy supervisor keeps serving the stock binary while it compiles, then restarts onto the new one and applies extension migrations. | No downtime during install beyond the restart itself. |
+| F17 | An import may give a server more hostnames than its limit (F9). | `import/commit` raises `gate_hostname_limit` to the imported count. |

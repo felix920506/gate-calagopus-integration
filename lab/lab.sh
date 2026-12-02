@@ -8,6 +8,8 @@
 #   ./lab.sh ping ARGS...     run mcping from the player container
 #   ./lab.sh dns              dump cf-mock records
 #   ./lab.sh e2e              run the end-to-end scenario (see e2e.sh)
+#   ./lab.sh ext              package the extension and install it in the panel
+#                             (the heavy image compiles it on restart)
 set -euo pipefail
 LAB="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$LAB/.." && pwd)"
@@ -35,6 +37,8 @@ case "$cmd" in
     rm -rf .run/gates && mkdir -p .run/gates
     for f in gates/*.yml; do n=$(basename "$f" .yml); mkdir -p ".run/gates/$n"; cp "$f" ".run/gates/$n/config.yml"; done
     compose up -d
+    # the panel (and so the extension) reaches gateway APIs and cf-mock on mgmt
+    docker network connect --ip 10.50.0.3 gcp-lab_mgmt gcp-panel-web-1 2>/dev/null || true
     # operator-managed edge records (D8): the panel never touches these
     for i in 1 2; do
       until compose exec -T player true 2>/dev/null; do sleep 1; done
@@ -65,6 +69,24 @@ case "$cmd" in
     ;;
   e2e)
     exec "$LAB/e2e.sh"
+    ;;
+  ext)
+    "$ROOT/scripts/package-extension.py" >/dev/null
+    mkdir -p panel/build/extensions
+    cp "$ROOT"/dist/*.c7s.zip panel/build/extensions/
+    since=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+    panel up -d
+    panel restart web
+    echo "waiting for the panel to compile the extension and restart onto it (a few minutes)..."
+    until docker logs --since "$since" gcp-panel-web-1 2>&1 | grep -q "applied extension migrations\|found extension migrations"; do
+      if docker logs --since "$since" gcp-panel-web-1 2>&1 | grep -qiE "build failed|failed to start"; then
+        docker logs --since "$since" gcp-panel-web-1 2>&1 | tail -40; exit 1
+      fi
+      sleep 5
+    done
+    until curl -fs -o /dev/null http://127.0.0.1:18000/api/settings; do sleep 2; done
+    docker network connect --ip 10.50.0.3 gcp-lab_mgmt gcp-panel-web-1 2>/dev/null || true
+    echo "extension installed"
     ;;
   *)
     sed -n '2,10p' "$0"; exit 1

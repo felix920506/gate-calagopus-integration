@@ -14,3 +14,6 @@ serde_json.workspace = true
 serde_yaml.workspace = true
 thiserror.workspace = true
 uuid.workspace = true
+
+[dev-dependencies]
+uuid = { workspace = true, features = ["v5"] }

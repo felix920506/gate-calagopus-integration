@@ -1,11 +1,21 @@
-# Local Calagopus panel used by the prototype as the source of servers,
-# nodes and allocations. Wings is not needed: routing only reads the DB.
+# Local Calagopus panel: the source of servers, nodes and allocations for
+# gatectl, and the host of the extension. Wings is not needed.
+#
+# The heavy image compiles extensions placed in ./build/extensions on start
+# (lab.sh ext). Without any archive there it runs the stock panel.
 name: gcp-panel
 services:
   web:
-    image: calagopus/panel:latest
+    image: calagopus/panel:heavy
     restart: unless-stopped
+    stop_grace_period: 40s
+    volumes:
+      - ./build/binaries:/app/binaries
+      - ./build/translations:/app/translations
+      - ./build/extensions:/app/extensions
+      - ./build/extension-migrations:/app/repo/database/extension-migrations
     environment:
+      - CARGO_BUILD_JOBS=4
       - DATABASE_URL=postgresql://panel:panel@db/panel
       - DATABASE_MIGRATE=true
       - PORT=8000

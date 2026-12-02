@@ -1,20 +1,68 @@
-# Prototype: Gate × Calagopus hostname routing
+# Gate × Calagopus hostname routing: prototype and extension
 
-This prototype covers the core-first phase of [`docs/STUDY.md`](docs/STUDY.md). It is a Rust workspace holding the routing logic and API clients, plus a Docker lab that runs the logic against real Gate instances and a real Calagopus database. Phase 2 wraps `gate-routing-core` (and the clients) into a Calagopus extension.
+This repository implements [`docs/STUDY.md`](docs/STUDY.md) in two phases:
 
-Only Docker is needed: Rust builds run inside `rust:1-slim-bookworm` (see `scripts/cargo.sh`).
+1. **Core first:** a Rust workspace with the routing logic and API clients, plus `gatectl`, a command-line controller, tested in a Docker lab against real Gate instances and a real Calagopus database.
+2. **Extension:** a Calagopus panel extension (`dev.felix920506.gaterouting`) that runs the same logic inside the panel, with the configuration in the panel database, an admin page, a read-only page for users, and a background reconcile loop.
+
+Only Docker is needed: Rust builds run inside `rust:1-slim-bookworm` (`scripts/cargo.sh`), and the extension compiles inside Calagopus's own `:heavy` image.
 
 ## Layout
 
 | Path | What |
 |---|---|
-| `crates/core` (`gate-routing-core`) | Pure logic with no I/O, shared with the future extension. It covers:<br>• the model and Lite route type<br>• graph validation (DAG, D12/D14, trust coverage)<br>• path computation and route rendering<br>• Gate config parsing<br>• the Cloudflare DNS planner (create, update, delete, adopt, convert, conflict)<br>• the import classifier |
+| `crates/core` (`gate-routing-core`) | Pure logic with no I/O. It covers:<br>• the model and Lite route type<br>• graph validation (DAG, D12/D14, trust coverage)<br>• path computation and route rendering<br>• Gate config parsing<br>• the Cloudflare DNS planner (create, update, delete, adopt, convert, conflict)<br>• the import classifier |
+| `crates/sync` (`gate-sync`) | One reconcile pass, shared by `gatectl` and the extension: probe, render, apply inner gateways first with ready-hop gating, then DNS for live hostnames. The caller persists what it learned about each gateway. |
 | `crates/gate-client` | ConnectRPC/JSON client for `GetStatus`, `GetConfig` and `ApplyConfig`. |
 | `crates/cloudflare` | Cloudflare v4 DNS records client: list by comment/name, CRUD, batch. |
-| `crates/gatectl` | Controller CLI standing in for the extension's background task and admin API. |
+| `crates/gatectl` | Command-line controller reading a YAML file instead of the extension's tables. |
 | `crates/cf-mock` | In-memory fake of the Cloudflare endpoints used. It enforces CNAME exclusivity and all-or-nothing batches. |
 | `crates/mctools` | Two lab tools:<br>• `mc-echo`, a fake Minecraft backend that reports the hostname and client IP it sees and honours PROXY v1/v2<br>• `mcping`, a status/login client that can prepend a PROXY v2 header |
-| `lab/` | Compose lab, Gate bootstrap configs, panel seed, `gatectl.yaml`, plus the `lab.sh`, `e2e.sh` and `import-demo.sh` scripts. |
+| `extension/` | The Calagopus extension, in the archive layout: `Metadata.toml`, `backend/` (Rust), `frontend/` (React), `migrations/`. |
+| `scripts/package-extension.py` | Builds `dist/dev_felix920506_gaterouting.c7s.zip`, vendoring the four shared crates into `backend/vendor/`. |
+| `scripts/ext-dev-build.sh` | Dev loop: compiles the panel with the extension in a container made from the heavy image (about a minute per change). |
+| `lab/` | Compose lab, Gate bootstrap configs, panel seed, `gatectl.yaml`, and the `lab.sh`, `e2e.sh`, `ext-e2e.sh` and `import-demo.sh` scripts. |
+
+## The extension
+
+### Install
+
+```
+scripts/package-extension.py      # -> dist/dev_felix920506_gaterouting.c7s.zip
+```
+
+Upload the archive on a Calagopus `:heavy` deployment (Admin → Extensions), or drop it into the heavy image's `extensions/` directory and restart. The panel compiles it (about 2.5 minutes on the 8-core ARM lab host), applies the migration and restarts onto the new binary. `panel_version` is `>=1.2.11`.
+
+### What it adds
+
+- **Tables** (one migration): gateways, reach, links, edge targets, zones, hostnames, static routes, catch-alls and the pending queue. It also adds `servers.gate_hostname_limit` (default 1, D6) and `nodes.gate_backend_host`.
+- **`feature_limits.hostnames`** on the server API structs, settable through the panel's normal create and update server endpoints.
+- **Permissions:**
+  - admin `gate-routing.read`, `gate-routing.manage` (hostnames, pending queue, sync) and `gate-routing.infrastructure` (gateways, graph, zones, tokens, import);
+  - server `hostnames.read`.
+- **Admin page** (Admin → Extensions → Gate Routing → Configure), with tabs:
+  - **Overview:** setup banner (import or start from scratch), counts, per-gateway status, *Sync now*, *Preview next pass*.
+  - **Hostnames:** the pending queue (assign, or generate `<uuid_short>.<default zone>`), assigning a hostname with an optional edge target and pinned allocation, the per-server limit, the hostname list with routing and DNS state.
+  - **Gateways:** add or edit, probe (inbound mode and trusted proxies read from Gate), live-vs-next-pass diff, observe/managed switch.
+  - **Topology:** links (refused if they break a graph rule, e.g. D14), edge targets, zones (the Cloudflare zone id is looked up if left empty), node addresses.
+  - **Import:** scan the live gateways, review the classification, commit (blocked rows need an explicit override, F6).
+  - **Settings:** Cloudflare token (stored encrypted) and API base, grace period, sync interval, persist, reserved names, MOTDs.
+- **Server page** "Hostnames" for users: read-only (D5); shows each address and whether it is routed.
+- **Background task** `gate-routing-sync`: one pass every `sync_interval_secs` (default 30 s), and about a second after any change made through the extension or to a server (update hook and server events). It expires pending entries whose grace period passed, stores each gateway's last probe and carried hosts (F5), and records each hostname's DNS state.
+- **Server create hook:** every new server enters the pending queue. With a grace period set (default 15 minutes) a hostname is generated after it; with 0 it waits for an admin (D4, D10).
+
+### HTTP API
+
+Admin endpoints live under `/api/admin/gate-routing/` and serve the extension's page, so they are not in the panel's OpenAPI document:
+
+- `status`, `plan`, `sync`, `settings`
+- `gateways`, `gateways/{id}`, `gateways/{id}/probe`, `gateways/{id}/diff`, `gateways/{id}/mode`
+- `links`, `targets`, `zones`, `nodes`
+- `servers`, `servers/{id}/limit`
+- `hostnames`, `hostnames/{id}`, `pending`, `pending/{server}/generate`
+- `setup/scratch`, `import/scan`, `import/commit`
+
+The user endpoint `GET /api/client/servers/{server}/gate-routing` is documented in OpenAPI.
 
 ## gatectl
 
@@ -27,25 +75,29 @@ gatectl import    # classify live routes into hostnames / static / blocked; --wr
 gatectl pending   # servers without a hostname and the <uuid_short>.<zone> they would get
 ```
 
-`gatectl.yaml` replaces the extension's tables: gateways, links, edge targets, zones and hostnames. Servers, nodes, locations and allocations are read from the Calagopus Postgres database, and nothing is written to it.
+`gatectl.yaml` stands in for the extension's tables. Servers, nodes, locations and allocations are read from the Calagopus Postgres database, and nothing is written to it.
 
 ## Lab
 
 ```
-lab/lab.sh build      # compile binaries into lab/.run/bin
-lab/lab.sh up         # start panel (lab/panel) + lab, seed panel DB and operator edge DNS records
-lab/e2e.sh            # full scenario with assertions (32 checks)
-lab/import-demo.sh scan|commit   # import a hand-written legacy setup, then manage it
-lab/lab.sh gatectl plan          # ad-hoc commands
+lab/lab.sh build      # compile gatectl and the lab tools into lab/.run/bin
+lab/lab.sh up         # start the panel (heavy image) and the lab; seed the panel DB and the operator's edge records
+lab/lab.sh ext        # package the extension and install it in the lab panel (compiles on restart)
+lab/e2e.sh            # gatectl scenario (32 checks)
+lab/ext-e2e.sh        # extension scenario through its HTTP API (58 checks)
+lab/import-demo.sh scan|commit   # gatectl import of a hand-written legacy setup
 lab/lab.sh ping 10.10.0.11:25565 --host survival.play.example.com --login
 ```
+
+The panel is at http://127.0.0.1:18000. `ext-e2e.sh` creates the admin `labadmin` / `lab-admin-password`. Each script resets the lab first: the seed empties the extension's tables and settings, so `gatectl` and the extension never manage the gateways at the same time.
 
 Topology:
 - `player` connects to the ingress gateways `gw-in-1` (whose API sits behind Caddy with a bearer token) and `gw-in-2`. Both are direct-mode and forward over PROXY to the proxy-mode inner gateways `gw-fra-a` and `gw-fra-b`, which reach node `fra-1`.
 - `gw-in-3` is a direct ingress that reaches node `ams-1` without any hop.
 - Edge targets are `edge-eu` (gw-in-1, gw-in-2) and `edge-ams` (gw-in-3), as operator-managed A records in the mock zone.
+- The panel container joins the lab's management network (10.50.0.3), so the extension can reach the gateway APIs and the Cloudflare mock.
 
-The e2e scenario checks:
+`e2e.sh` checks:
 - **Routing:** the real player IP survives two hops; MOTDs don't mix; unknown hosts hit the catch-all; Forge handshakes still match.
 - **PROXY behaviour:** spoofed headers are rejected, trusted ones honoured, and headerless connections accepted.
 - **Validation:** a link into a direct gateway is refused (D14).
@@ -58,12 +110,32 @@ The e2e scenario checks:
 - **DNS:** records are tagged and DNS-only, and the edge records are untouched.
 - **Persistence:** a restarted gateway keeps its routes.
 
-The prototype findings (F1-F10) are listed in `docs/STUDY.md` §15.
+`ext-e2e.sh` builds the same network through the extension's API, then checks:
+- **Setup:** admin login and settings; gateways probed on creation (through the token-protected API too); tokens never returned.
+- **Graph:** a D14 link is refused and rolled back; the Cloudflare zone id is looked up.
+- **From scratch (D10):** every existing server is queued, with no deadline.
+- **Hostnames:**
+  - names are normalized; the default target comes from the zone;
+  - the limit of 1 is enforced, and raising it works;
+  - reserved and duplicate names are refused;
+  - generation uses `<uuid_short>.<default zone>`.
+- **Observe mode:** nothing is written and no DNS is created; the diff shows what would be applied.
+- **Managed:**
+  - inner gateways are applied first;
+  - hostnames go live, and `broken` (on a 0.0.0.0 allocation) explains why it is not;
+  - DNS records are DNS-only, tagged CNAMEs.
+- **Routing:** the player IP survives two hops; generated hostnames route; direct ingress works; the catch-all answers unknown hosts.
+- **User view:** the server API lists hostnames, their live state and the limit, and `feature_limits.hostnames` appears on the server object.
+- **Background loop:** suspension shows its MOTD; deleting a hostname removes its record without a manual sync.
+- **Import scan:** the managed setup classifies cleanly.
+- **Permissions:** admin endpoints need a session.
 
-## Not in the prototype (Phase 2, extension)
+## Not done yet
 
-- Hostname lifecycle: the label at creation, the pending queue with its deadline, short-id generation, and `hostname_limit`.
-- Admin and user UI and permissions.
-- Event-driven kicks (model hooks): `gatectl` re-reads everything each run.
-- Encrypted token storage: tokens come from environment variables.
-- Real Cloudflare, and real TLS in front of the Gate APIs (the lab's Caddy uses plain HTTP).
+- **Assigning a hostname inside the panel's create-server form.** New servers go to the pending queue instead, and an admin assigns from the extension page. An admin tab on the server's own page is also missing.
+- **The create hook is untested in the lab.** Creating a server needs Wings, which the lab doesn't run. The hook only inserts the pending row, the same thing "start from scratch" does, and that part is tested.
+- **Path inspector and graph view** (§7.5): the diff and the plan preview cover the debugging need for now.
+- **Hostname rename:** remove and add instead.
+- **Node and allocation changes** are picked up by the interval pass, not by a hook.
+- **Real Cloudflare** and real TLS in front of the Gate APIs (the lab's Caddy uses plain HTTP).
+- **The admin page has only been type-checked and built** with the panel's frontend. It has not been clicked through in a browser.

@@ -3,6 +3,18 @@
 -- prototype only reads these tables.
 BEGIN;
 
+-- Reset the extension's data (if installed) so gatectl and the extension do
+-- not both manage the lab gateways.
+DO $$ BEGIN
+  IF to_regclass('public.gate_gateways') IS NOT NULL THEN
+    TRUNCATE gate_hostnames, gate_pending_hostnames, gate_zones, gate_edge_target_gateways, gate_edge_targets,
+             gate_static_routes, gate_catch_alls, gate_links, gate_gateway_reach, gate_gateways;
+    UPDATE nodes SET gate_backend_host = NULL;
+    UPDATE servers SET gate_hostname_limit = 1;
+    DELETE FROM settings WHERE key LIKE 'dev.felix920506.gaterouting::%';
+  END IF;
+END $$;
+
 INSERT INTO locations (uuid, name) VALUES
   ('00000000-0000-4000-8000-000000000010', 'FRA'),
   ('00000000-0000-4000-8000-000000000011', 'AMS')
@@ -33,8 +45,9 @@ ON CONFLICT (uuid) DO NOTHING;
 INSERT INTO nest_eggs (uuid, nest_uuid, author, name, config_files, config_startup, config_stop, config_script,
                        startup_commands, features, docker_images, file_denylist) VALUES
   ('00000000-0000-4000-8000-000000000003', '00000000-0000-4000-8000-000000000002', 'lab@example.invalid', 'Paper',
-   '[]', '{}', '{}', '{}', '{}', '{}', '{}', '{}')
-ON CONFLICT (uuid) DO NOTHING;
+   '[]', '{}', '{"type":"command","value":"stop"}', '{"container":"debian:bookworm-slim","entrypoint":"bash","content":""}',
+   '{}', '{}', '{}', '{}')
+ON CONFLICT (uuid) DO UPDATE SET config_stop = EXCLUDED.config_stop, config_script = EXCLUDED.config_script;
 
 INSERT INTO servers (uuid, uuid_short, node_uuid, owner_uuid, egg_uuid, name, memory, swap, disk, cpu, pinned_cpus,
                      startup, image) VALUES
