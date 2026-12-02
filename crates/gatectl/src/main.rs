@@ -82,16 +82,6 @@ fn state_path(cli: &Cli, cfg: &config::Config) -> PathBuf {
     }
 }
 
-fn record_state(state: &mut State, topo: &gate_routing_core::model::Topology, live: &BTreeMap<String, Result<Live, String>>, applied: &BTreeMap<String, BTreeSet<String>>) {
-    for g in &topo.gateways {
-        if let Some(Ok(_)) = live.get(&g.name) {
-            let e = state.gateways.entry(g.name.clone()).or_default();
-            e.detected = g.detected.clone();
-            e.hosts = applied.get(&g.name).cloned().unwrap_or_default();
-        }
-    }
-}
-
 fn print_issues(issues: &[gate_routing_core::graph::Issue]) {
     if issues.is_empty() {
         println!("validation: ok");
@@ -144,7 +134,7 @@ async fn run(cli: Cli) -> Result<()> {
         Cmd::Probe => {
             let (cfg, _snap, mut topo) = load_all(&cli).await?;
             let state = State::load(&state_path(&cli, &cfg));
-            let live = probe(&cfg, &mut topo, &state).await;
+            let live = probe(&mut topo, &gate_clients(&cfg), &state.gateways).await;
             for g in &topo.gateways {
                 match (&g.detected, live.get(&g.name)) {
                     (Some(d), Some(Ok(l))) => println!(
@@ -165,8 +155,9 @@ async fn run(cli: Cli) -> Result<()> {
         Cmd::Plan { json } => {
             let (cfg, snap, mut topo) = load_all(&cli).await?;
             let state = State::load(&state_path(&cli, &cfg));
-            let live = probe(&cfg, &mut topo, &state).await;
-            let p = plan(&topo, &snap, &cfg);
+            let clients = gate_clients(&cfg);
+            let live = probe(&mut topo, &clients, &state.gateways).await;
+            let p = plan(&topo, &snap, &cfg.settings.render);
             if *json {
                 println!("{}", serde_json::to_string_pretty(&serde_json::json!({
                     "issues": p.issues, "routes": p.rendered.routes, "hostnames": p.rendered.hostnames,
@@ -190,7 +181,7 @@ async fn run(cli: Cli) -> Result<()> {
                 );
             }
             println!("\ngateways:");
-            let (applied, outcomes) = apply_gateways(&cfg, &topo, &p, &live, &state, true).await;
+            let (applied, outcomes) = apply_gateways(&topo, &p, &live, &state.gateways, &clients, cfg.persist(), true).await;
             for g in &topo.gateways {
                 let o = &outcomes[&g.name];
                 println!("  {} [{}]", g.name, o.action);
@@ -207,7 +198,10 @@ async fn run(cli: Cli) -> Result<()> {
                 }
             }
             let live_hosts = live_hostnames(&topo, &p, &applied);
-            let dns = dns_phase(&cfg, &topo, &p, &live_hosts, true).await?;
+            let dns = match cloudflare(&cfg) {
+                Some(cf) => dns_phase(&cf, &topo, &p, &live_hosts, true).await,
+                None => DnsOutcome::default(),
+            };
             println!("\ndns (after the routes above are applied):");
             if dns.ops.is_empty() && dns.errors.is_empty() {
                 println!("  in sync");
@@ -215,7 +209,7 @@ async fn run(cli: Cli) -> Result<()> {
             for (_z, op) in &dns.ops {
                 println!("  {}", serde_json::to_string(op)?);
             }
-            for e in &dns.errors {
+            for (_, e) in &dns.errors {
                 println!("  ERROR {e}");
             }
         }
@@ -223,46 +217,48 @@ async fn run(cli: Cli) -> Result<()> {
             let (cfg, snap, mut topo) = load_all(&cli).await?;
             let spath = state_path(&cli, &cfg);
             let mut state = State::load(&spath);
-            let live = probe(&cfg, &mut topo, &state).await;
-            let p = plan(&topo, &snap, &cfg);
+            let clients = gate_clients(&cfg);
+            let cf = cloudflare(&cfg);
             let ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs();
-            match refuse_if_invalid(&p) {
-                Err(e) => {
-                    println!("[{ts}] {e}");
+            let input = SyncInput {
+                panel: &snap,
+                settings: &cfg.settings.render,
+                clients: &clients,
+                cloudflare: cf.as_ref(),
+                persist: cfg.persist(),
+                dry_run: false,
+            };
+            let (report, _live) = sync(&mut topo, &mut state.gateways, input).await;
+            if !report.blocked.is_empty() {
+                println!("[{ts}] refusing to apply; fix these first:\n  {}", report.blocked.join("\n  "));
+            } else {
+                for i in report.issues.iter() {
+                    println!("[{ts}] {i}");
                 }
-                Ok(()) => {
-                    for i in p.issues.iter() {
-                        println!("[{ts}] {i}");
-                    }
-                    let (applied, outcomes) = apply_gateways(&cfg, &topo, &p, &live, &state, false).await;
-                    record_state(&mut state, &topo, &live, &applied);
-                    state.save(&spath)?;
-                    for (g, o) in &outcomes {
-                        if o.action != "unchanged" || !o.deferred.is_empty() || !o.partial.is_empty() {
-                            let mut extra = String::new();
-                            if !o.deferred.is_empty() {
-                                extra.push_str(&format!(" (deferred: {})", o.deferred.join(", ")));
-                            }
-                            if !o.partial.is_empty() {
-                                extra.push_str(&format!(" (ready hops only: {})", o.partial.join(", ")));
-                            }
-                            println!("[{ts}] {g}: {}{extra}", o.action);
+                state.save(&spath)?;
+                for (g, o) in &report.gateways {
+                    if o.action != "unchanged" || !o.deferred.is_empty() || !o.partial.is_empty() {
+                        let mut extra = String::new();
+                        if !o.deferred.is_empty() {
+                            extra.push_str(&format!(" (deferred: {})", o.deferred.join(", ")));
                         }
-                        for w in &o.warnings {
-                            println!("[{ts}] {g}: warning: {w}");
+                        if !o.partial.is_empty() {
+                            extra.push_str(&format!(" (ready hops only: {})", o.partial.join(", ")));
                         }
+                        println!("[{ts}] {g}: {}{extra}", o.action);
                     }
-                    let live_hosts = live_hostnames(&topo, &p, &applied);
-                    let dns = dns_phase(&cfg, &topo, &p, &live_hosts, false).await?;
-                    for (z, op) in &dns.ops {
-                        println!("[{ts}] dns {z}: {}", serde_json::to_string(op)?);
+                    for w in &o.warnings {
+                        println!("[{ts}] {g}: warning: {w}");
                     }
-                    for e in &dns.errors {
-                        println!("[{ts}] dns ERROR {e}");
-                    }
-                    if watch.is_none() {
-                        println!("[{ts}] done: {} hostname(s) live", live_hosts.len());
-                    }
+                }
+                for (z, op) in &report.dns.ops {
+                    println!("[{ts}] dns {z}: {}", serde_json::to_string(op)?);
+                }
+                for (_, e) in &report.dns.errors {
+                    println!("[{ts}] dns ERROR {e}");
+                }
+                if watch.is_none() {
+                    println!("[{ts}] done: {} hostname(s) live", report.live_hostnames.len());
                 }
             }
             match watch {
@@ -273,15 +269,15 @@ async fn run(cli: Cli) -> Result<()> {
         Cmd::Render { gateway } => {
             let (cfg, snap, mut topo) = load_all(&cli).await?;
             let state = State::load(&state_path(&cli, &cfg));
-            let _ = probe(&cfg, &mut topo, &state).await;
-            let p = plan(&topo, &snap, &cfg);
+            let _ = probe(&mut topo, &gate_clients(&cfg), &state.gateways).await;
+            let p = plan(&topo, &snap, &cfg.settings.render);
             let routes = p.rendered.routes.get(gateway).context("unknown gateway")?;
             print!("{}", serde_yaml::to_string(&serde_json::json!({"config": {"lite": {"routes": routes}}}))?);
         }
         Cmd::Import { from_file, write, force } => {
             let (cfg, snap, mut topo) = load_all(&cli).await?;
             let state = State::load(&state_path(&cli, &cfg));
-            let live = probe(&cfg, &mut topo, &state).await;
+            let live = probe(&mut topo, &gate_clients(&cfg), &state.gateways).await;
             let mut routes: BTreeMap<String, Vec<LiteRoute>> = BTreeMap::new();
             let files: BTreeMap<&str, &str> = from_file.iter().filter_map(|s| s.split_once('=')).collect();
             for g in &topo.gateways {

@@ -131,10 +131,6 @@ impl Config {
         self.settings.persist.unwrap_or(true)
     }
 
-    pub fn gateway_cfg(&self, name: &str) -> Option<&GatewayConfig> {
-        self.gateways.iter().find(|g| g.name == name)
-    }
-
     /// Builds the core `Topology` (without `detected`, which comes from probing).
     pub fn topology(&self, panel: &PanelSnapshot, locations: &Locations) -> Result<Topology> {
         let mut gateways = Vec::new();

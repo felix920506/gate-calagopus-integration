@@ -18,6 +18,8 @@ x-tools: &tools
   image: debian:bookworm-slim
   volumes:
     - ./.run/bin:/opt/bin:ro
+    # reqwest 0.13 loads the platform CA store; the slim image has none
+    - /etc/ssl/certs:/etc/ssl/certs:ro
   restart: unless-stopped
 
 services:
@@ -107,6 +109,7 @@ services:
       CF_API_TOKEN: lab-cf-token
     volumes:
       - ./.run/bin:/opt/bin:ro
+      - /etc/ssl/certs:/etc/ssl/certs:ro
       - ./:/lab
     networks:
       mgmt: { ipv4_address: 10.50.0.4 }
