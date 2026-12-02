@@ -1,0 +1,14 @@
+# Bootstrap config for gw-in-2 (operator-owned; the panel only replaces lite.routes).
+config:
+  bind: 0.0.0.0:25565
+  lite:
+    enabled: true
+    routes:
+      - host: '*'
+        backend: 127.0.0.1:1
+        fallback:
+          motd: "§cUnknown server address (gw-in-2)"
+          version: { name: Unknown, protocol: -1 }
+api:
+  enabled: true
+  bind: 10.50.0.12:8080

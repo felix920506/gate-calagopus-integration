@@ -1,0 +1,18 @@
+# Bootstrap config for gw-fra-a (operator-owned; the panel only replaces lite.routes).
+config:
+  bind: 0.0.0.0:25565
+  proxyProtocol: true
+  proxyProtocolTrustedProxies:
+    - 10.20.0.11/32
+    - 10.20.0.12/32
+  lite:
+    enabled: true
+    routes:
+      - host: '*'
+        backend: 127.0.0.1:1
+        fallback:
+          motd: "§cUnknown server address (gw-fra-a)"
+          version: { name: Unknown, protocol: -1 }
+api:
+  enabled: true
+  bind: 10.50.0.21:8080

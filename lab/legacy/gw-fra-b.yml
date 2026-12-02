@@ -1,0 +1,26 @@
+# Hand-written 'existing setup' for gw-fra-b (import demo)
+config:
+  bind: 0.0.0.0:25565
+  proxyProtocol: true
+  proxyProtocolTrustedProxies:
+    - 10.20.0.11/32
+    - 10.20.0.12/32
+  lite:
+    enabled: true
+    routes:
+      - host: survival.play.example.com
+        backend: 10.30.0.101:25565
+        proxyProtocol: true
+        fallback:
+          motd: "§aSurvival §7is restarting, back soon"
+      - host: [creative.play.example.com, build.play.example.com]
+        backend: 10.30.0.101:25566
+      - host: nopp.play.example.com
+        backend: 10.30.0.101:25567
+      - host: staff.internal.example.com
+        backend: 10.30.0.101:25567
+      - host: '*'
+        backend: 127.0.0.1:1
+api:
+  enabled: true
+  bind: 10.50.0.22:8080

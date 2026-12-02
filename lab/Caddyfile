@@ -1,0 +1,9 @@
+# Authenticating front for gw-in-1's Gate API (Gate's API has no auth).
+# Plain HTTP in the lab; use TLS in production.
+:8443 {
+	@authorized header Authorization "Bearer {$GATE_API_TOKEN}"
+	handle @authorized {
+		reverse_proxy 127.0.0.1:8080
+	}
+	respond "unauthorized" 401
+}

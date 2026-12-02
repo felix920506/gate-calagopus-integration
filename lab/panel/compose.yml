@@ -1,0 +1,33 @@
+# Local Calagopus panel used by the prototype as the source of servers,
+# nodes and allocations. Wings is not needed: routing only reads the DB.
+name: gcp-panel
+services:
+  web:
+    image: calagopus/panel:latest
+    restart: unless-stopped
+    environment:
+      - DATABASE_URL=postgresql://panel:panel@db/panel
+      - DATABASE_MIGRATE=true
+      - PORT=8000
+      - APP_PRIMARY=true
+      - APP_ENCRYPTION_KEY=prototype-only-not-secret
+      - REDIS_URL=redis://cache
+    ports:
+      - 127.0.0.1:18000:8000
+    depends_on: [db, cache]
+  db:
+    image: postgres:16
+    restart: unless-stopped
+    environment:
+      - POSTGRES_USER=panel
+      - POSTGRES_PASSWORD=panel
+      - POSTGRES_DB=panel
+    ports:
+      - 127.0.0.1:55432:5432
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+  cache:
+    image: valkey/valkey:8.1.4-alpine
+    restart: unless-stopped
+volumes:
+  pgdata: {}

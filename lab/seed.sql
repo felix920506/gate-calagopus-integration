@@ -1,0 +1,62 @@
+-- Seeds the local Calagopus DB with nodes, allocations and servers that
+-- match the lab's fake backends. Idempotent. Wings is not involved: the
+-- prototype only reads these tables.
+BEGIN;
+
+INSERT INTO locations (uuid, name) VALUES
+  ('00000000-0000-4000-8000-000000000010', 'FRA'),
+  ('00000000-0000-4000-8000-000000000011', 'AMS')
+ON CONFLICT (uuid) DO NOTHING;
+
+INSERT INTO nodes (uuid, location_uuid, name, url, sftp_port, memory, disk, token_id, token) VALUES
+  ('00000000-0000-4000-8000-000000000020', '00000000-0000-4000-8000-000000000010', 'fra-1',  'http://10.30.0.101:8080', 2022, 32768, 512000, 'labfra1000000000', '\x01'),
+  ('00000000-0000-4000-8000-000000000021', '00000000-0000-4000-8000-000000000011', 'ams-1',  'http://10.40.0.101:8080', 2022, 32768, 512000, 'labams1000000000', '\x02'),
+  ('00000000-0000-4000-8000-000000000022', '00000000-0000-4000-8000-000000000011', 'zero-1', 'http://10.40.0.102:8080', 2022, 32768, 512000, 'labzero100000000', '\x03')
+ON CONFLICT (uuid) DO NOTHING;
+
+INSERT INTO node_allocations (uuid, node_uuid, ip, port) VALUES
+  ('00000000-0000-4000-8000-000000000030', '00000000-0000-4000-8000-000000000020', '10.30.0.101', 25565),
+  ('00000000-0000-4000-8000-000000000031', '00000000-0000-4000-8000-000000000020', '10.30.0.101', 25566),
+  ('00000000-0000-4000-8000-000000000034', '00000000-0000-4000-8000-000000000020', '10.30.0.101', 25567),
+  ('00000000-0000-4000-8000-000000000032', '00000000-0000-4000-8000-000000000021', '10.40.0.101', 25565),
+  ('00000000-0000-4000-8000-000000000033', '00000000-0000-4000-8000-000000000022', '0.0.0.0',     25570)
+ON CONFLICT (uuid) DO NOTHING;
+
+INSERT INTO users (uuid, username, email, admin) VALUES
+  ('00000000-0000-4000-8000-000000000001', 'labowner', 'labowner@example.invalid', true)
+ON CONFLICT (uuid) DO NOTHING;
+
+INSERT INTO nests (uuid, author, name) VALUES
+  ('00000000-0000-4000-8000-000000000002', 'lab@example.invalid', 'Minecraft')
+ON CONFLICT (uuid) DO NOTHING;
+
+INSERT INTO nest_eggs (uuid, nest_uuid, author, name, config_files, config_startup, config_stop, config_script,
+                       startup_commands, features, docker_images, file_denylist) VALUES
+  ('00000000-0000-4000-8000-000000000003', '00000000-0000-4000-8000-000000000002', 'lab@example.invalid', 'Paper',
+   '[]', '{}', '{}', '{}', '{}', '{}', '{}', '{}')
+ON CONFLICT (uuid) DO NOTHING;
+
+INSERT INTO servers (uuid, uuid_short, node_uuid, owner_uuid, egg_uuid, name, memory, swap, disk, cpu, pinned_cpus,
+                     startup, image) VALUES
+  ('aa010000-0000-4000-8000-000000000040', x'aa010000'::int, '00000000-0000-4000-8000-000000000020', '00000000-0000-4000-8000-000000000001', '00000000-0000-4000-8000-000000000003', 'survival', 4096, 0, 10240, 200, '{}', 'java -jar server.jar', 'ghcr.io/example/paper'),
+  ('aa020000-0000-4000-8000-000000000041', x'0a020000'::int, '00000000-0000-4000-8000-000000000020', '00000000-0000-4000-8000-000000000001', '00000000-0000-4000-8000-000000000003', 'creative', 4096, 0, 10240, 200, '{}', 'java -jar server.jar', 'ghcr.io/example/paper'),
+  ('aa030000-0000-4000-8000-000000000042', x'0a030000'::int, '00000000-0000-4000-8000-000000000021', '00000000-0000-4000-8000-000000000001', '00000000-0000-4000-8000-000000000003', 'skyblock', 4096, 0, 10240, 200, '{}', 'java -jar server.jar', 'ghcr.io/example/paper'),
+  ('aa040000-0000-4000-8000-000000000043', x'0a040000'::int, '00000000-0000-4000-8000-000000000022', '00000000-0000-4000-8000-000000000001', '00000000-0000-4000-8000-000000000003', 'broken',   4096, 0, 10240, 200, '{}', 'java -jar server.jar', 'ghcr.io/example/paper'),
+  ('aa050000-0000-4000-8000-000000000044', x'0a050000'::int, '00000000-0000-4000-8000-000000000020', '00000000-0000-4000-8000-000000000001', '00000000-0000-4000-8000-000000000003', 'newbie',   4096, 0, 10240, 200, '{}', 'java -jar server.jar', 'ghcr.io/example/paper')
+ON CONFLICT (uuid) DO NOTHING;
+
+-- servers.allocation_uuid references server_allocations.uuid (not node_allocations)
+INSERT INTO server_allocations (uuid, server_uuid, allocation_uuid) VALUES
+  ('5a000000-0000-4000-8000-000000000030', 'aa010000-0000-4000-8000-000000000040', '00000000-0000-4000-8000-000000000030'),
+  ('5a000000-0000-4000-8000-000000000031', 'aa020000-0000-4000-8000-000000000041', '00000000-0000-4000-8000-000000000031'),
+  ('5a000000-0000-4000-8000-000000000032', 'aa030000-0000-4000-8000-000000000042', '00000000-0000-4000-8000-000000000032'),
+  ('5a000000-0000-4000-8000-000000000033', 'aa040000-0000-4000-8000-000000000043', '00000000-0000-4000-8000-000000000033'),
+  ('5a000000-0000-4000-8000-000000000034', 'aa050000-0000-4000-8000-000000000044', '00000000-0000-4000-8000-000000000034')
+ON CONFLICT (allocation_uuid) DO NOTHING;
+
+UPDATE servers s SET allocation_uuid = sa.uuid
+FROM server_allocations sa
+WHERE sa.server_uuid = s.uuid AND s.allocation_uuid IS NULL
+  AND s.uuid::text LIKE 'aa0_0000-0000-4000-8000-%';
+
+COMMIT;

@@ -1,0 +1,16 @@
+[package]
+name = "gate-routing-core"
+description = "Pure routing logic: gateway graph, Lite route rendering, DNS planning, import classification"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ipnet.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
