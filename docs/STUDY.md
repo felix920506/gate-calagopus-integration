@@ -566,3 +566,48 @@ Later in the trial preparation:
 
 Tests: core 26 unit tests; `lab/ext-e2e.sh` 82 checks; `lab/e2e.sh` 32; `lab/ui-smoke.sh` drives every page in Chromium, including an assignment through the server tab.
 
+## 18. Connection options for the control channel and hops (2026-12-03)
+
+**The question:** can gateways be reached without exposing a control port, and can hops cross NAT? There are two kinds of traffic:
+- **Control:** the panel calls Gate's API, which has no authentication of its own.
+- **Data:** Minecraft TCP between gateways, carrying PROXY headers. The receiving gateway trusts a header only if it comes from a listed source IP.
+
+### Tailcat: tested
+
+Tested with tailcat v0.8.0, the Tokyo VPS gateway and the lab panel.
+- **Setup:** the gateway serves `127.0.0.1:8080` with `--allow=<panel nodekey>`. The panel host runs `tailcat forward` to a local port.
+- **What worked:**
+  - Direct path at 38 ms after starting over the Tokyo relay.
+  - A client with a different key got no response at all.
+  - Syncs and probes ran over it with the VPS's API port closed.
+- **Restarts:**
+  - Saved keys keep the addresses and the allowlist stable across restarts and reboots, so no pairing is needed again.
+  - A running forwarder hung after the gateway *rebooted*; it had survived a service restart.
+  - A watchdog that restarts the forwarder when the probe fails brings it back within one probe interval (F32).
+- **Verdict:** fine for the control channel in a trial (`deploy/tailcat/`). It is too young, with no stability promise and public relays without an SLA, to be the only path in production without your own `derper`. It is not meant for player traffic.
+
+### Other options: from documentation, not tested here
+
+- **Tailscale / Headscale:**
+  - Routed overlay with a stable 100.x IP per node, direct when possible and DERP otherwise.
+  - The control channel is ACL'd by tags.
+  - A hop between gateways keeps a stable source IP, so a PROXY trust list can name the upstream's tailnet IP.
+  - Enrollment can be automated (OAuth client → tagged, pre-authorized auth keys; Headscale pre-auth keys).
+  - Identity survives reboots; the client is BSD-3, and Headscale (BSD-3) self-hosts the control server.
+  - **The most suitable option for both the control channel and NAT-crossing hops.**
+- **ZeroTier:**
+  - Routed peer-to-peer overlay with stable member IPs, which also suits hops.
+  - Enrollment through the controller API; identity survives reboots.
+  - Since 1.16 the self-hosted controller is under a source-available licence that allows only non-commercial use, and the API on ZeroTier Central needs a paid plan.
+  - **A licensing blocker for a commercial host.**
+- **Pangolin (Newt / Gerbil):**
+  - A self-hosted tunnelled reverse proxy. Gateways run an outbound-only connector, with an API for creating sites.
+  - Raw TCP resources are unauthenticated pipes on the Pangolin server, and the connector rewrites the source address.
+  - The receiving gateway would trust Pangolin's address for *any* sender, which breaks the PROXY trust model.
+  - **Usable for the control channel at most, and heavier than the alternatives.**
+
+| # | Finding | Resolution |
+|---|---|---|
+| F32 | A running `tailcat forward` does not recover when the serving peer reboots (v0.8.0); a new one connects immediately. | A watchdog timer probes the API through the forwarder and restarts it (`deploy/tailcat/`). |
+| F33 | For hops across NAT, the overlay must keep a stable source IP per peer, or the PROXY-protocol trust list loses its meaning. | Prefer routed overlays (Tailscale/Headscale, ZeroTier) to relaying proxies (Pangolin) for gateway hops. |
+

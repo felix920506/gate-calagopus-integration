@@ -1,0 +1,9 @@
+# Panel host: a running forwarder does not recover when its gateway reboots
+# (tailcat v0.8.0); a fresh one connects at once. Probe and restart on failure.
+[Unit]
+Description=Probe gateway %i's API through Tailcat, restart the forwarder on failure
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/gate-tailcat/%i.env
+ExecStart=/bin/sh -c 'curl -fsS -m 8 -o /dev/null -X POST "http://${BIND}:${PORT}/minekube.gate.v1.GateService/GetStatus" -H "Content-Type: application/json" -d "{}" || systemctl restart tailcat-forward@%i'

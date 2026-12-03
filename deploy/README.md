@@ -36,6 +36,27 @@ For each gateway host, copy [`gate/`](gate/) and:
 
 Gate rewrites `config.yml` whenever the panel applies routes (`persist`, on by default), so a restarted gateway comes back with its last routes. The file is written in expanded form with comments removed: keep your template elsewhere. Only `lite.routes` is ever changed by the panel.
 
+### Option: API over Tailcat (no inbound API port)
+
+Instead of Caddy on a public port, the gateway can offer its API through [Tailcat](https://github.com/tailscale/tailcat) (WireGuard with NAT traversal, no account or control plane). The gateway dials out, so it needs no open API port and may sit behind NAT. Templates are in [`tailcat/`](tailcat/).
+
+1. **Panel host, once:** `tailcat genkey --client --key=panel-client`. Its `nodekey:…` is the only key the gateways will accept.
+2. **Each gateway:**
+   - Run `tailcat genkey --key=default`. It prints the gateway's address, which is a secret.
+   - Install `tailcat-gate-api.service` with the panel's nodekey.
+   - Remove the API port (8443) and port 80 from the firewall, and stop Caddy.
+3. **Panel host, per gateway:**
+   - Create `/etc/gate-tailcat/<name>.env` with `TC_ADDR`, `BIND` and `PORT`.
+   - Enable `tailcat-forward@<name>` and `tailcat-watchdog@<name>.timer`.
+   - In the panel, set the gateway's API URL to `http://BIND:PORT` and clear its token.
+
+Tested with a VPS gateway (tailcat v0.8.0). The keys are saved, so addresses and access survive restarts and reboots on both sides without pairing again.
+- **Reboot recovery:** a forwarder that is already running did not recover when its gateway rebooted, but a new one connected at once. The watchdog therefore restarts it when the API stops answering, and the panel reached the gateway again about 30 s after its reboot.
+- **Caveats:**
+  - Tailcat is young (open-sourced in August 2026) and makes no stability promises.
+  - Its public relays are rate-limited, have no SLA, and keep metadata logs. You can run your own `derper` instead.
+  - Use it for the control channel only, not for player traffic.
+
 ## 2. Install the extension
 
 1. Build the archive: `scripts/package-extension.py` → `dist/dev_felix920506_gaterouting.c7s.zip`.

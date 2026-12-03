@@ -1,0 +1,22 @@
+# Panel host: one forwarder per gateway, exposing its API on a local port for
+# the panel container. Instance name = gateway name; per-gateway settings in
+# /etc/gate-tailcat/<name>.env:
+#   TC_ADDR=tc...            (the gateway's address, from genkey; keep it private)
+#   BIND=172.17.0.1          (an address the panel container can reach)
+#   PORT=18081
+# Set the gateway's API URL in the panel to http://BIND:PORT and clear its token.
+#   tailcat genkey --client --key=panel-client   # once; its nodekey goes in --allow on gateways
+[Unit]
+Description=Tailcat forward to gateway %i's Gate API
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Environment=HOME=/root
+EnvironmentFile=/etc/gate-tailcat/%i.env
+ExecStart=/usr/local/bin/tailcat forward --key=panel-client --bind=${BIND} ${TC_ADDR} ${PORT}:8080
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
