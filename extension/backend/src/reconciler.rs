@@ -32,32 +32,78 @@ pub fn kick() {
     KICK.notify_one();
 }
 
+/// For hooks that run inside the panel's transaction: kick now and again a
+/// few seconds later, in case the first pass ran before the commit.
+pub fn kick_after_commit() {
+    kick();
+    tokio::spawn(async {
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        kick();
+    });
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Mode {
+    /// Nothing is written to gateways, DNS or the database.
+    pub dry_run: bool,
+    /// Carry out removals beyond `removal_limit` (an admin confirmed them).
+    pub allow_removals: bool,
+}
+
 pub fn last_pass() -> Option<LastPass> {
     LAST.read().ok().and_then(|l| l.clone())
 }
 
+/// API clients for the gateways. A gateway whose client cannot be built (or
+/// whose token cannot be decrypted) is left out and shows up as unreachable.
 pub async fn gate_clients(state: &State, rows: &[db::GatewayRow]) -> BTreeMap<String, GateClient> {
     let mut out = BTreeMap::new();
     for g in rows {
         let token = match &g.api_token_enc {
-            Some(enc) if !enc.is_empty() => state.database.decrypt_base64(enc).await.ok().map(|t| t.to_string()),
+            Some(enc) if !enc.is_empty() => match state.database.decrypt_base64(enc).await {
+                Ok(t) => Some(t.to_string()),
+                Err(e) => {
+                    tracing::error!(gateway = %g.name, "gate routing: cannot decrypt the API token: {e:#}");
+                    continue;
+                }
+            },
             _ => None,
         };
-        out.insert(g.name.clone(), GateClient::new(&g.api_url, token));
+        match GateClient::new(&g.api_url, token) {
+            Ok(c) => {
+                out.insert(g.name.clone(), c);
+            }
+            Err(e) => tracing::error!(gateway = %g.name, "gate routing: cannot create an API client: {e}"),
+        }
     }
     out
 }
 
 pub fn cloudflare(token: &str, general: &settings::GeneralSettings) -> Option<CloudflareClient> {
-    (!token.is_empty()).then(|| CloudflareClient::new(&general.cloudflare_api_base, token.to_string()))
+    if token.is_empty() {
+        return None;
+    }
+    CloudflareClient::new(&general.cloudflare_api_base, token.to_string())
+        .inspect_err(|e| tracing::error!("gate routing: cannot create the Cloudflare client: {e}"))
+        .ok()
 }
 
 /// Runs one pass. With `dry_run`, nothing is written to gateways, DNS or the
 /// database (pending hostnames are not generated either).
-pub async fn run_pass(state: &State, dry_run: bool) -> Result<SyncReport, anyhow::Error> {
+///
+/// Passes are serialized within this process (mutex) and across panel
+/// processes sharing the database (a transaction-scoped advisory lock, held
+/// for the whole pass and released even if the pass is cancelled).
+pub async fn run_pass(state: &State, mode: Mode) -> Result<SyncReport, anyhow::Error> {
+    let dry_run = mode.dry_run;
     let _guard = PASS.lock().await;
+    let mut lock_tx = state.database.write().begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('dev.felix920506.gaterouting:pass'))")
+        .execute(&mut *lock_tx)
+        .await?;
     let started = std::time::Instant::now();
-    let result = pass(state, dry_run).await;
+    let result = pass(state, mode).await;
+    let _ = lock_tx.commit().await;
     if !dry_run {
         let entry = LastPass {
             finished_at: chrono::Utc::now(),
@@ -72,14 +118,18 @@ pub async fn run_pass(state: &State, dry_run: bool) -> Result<SyncReport, anyhow
     result
 }
 
-async fn pass(state: &State, dry_run: bool) -> Result<SyncReport, anyhow::Error> {
+async fn pass(state: &State, mode: Mode) -> Result<SyncReport, anyhow::Error> {
+    let dry_run = mode.dry_run;
     let (cf_token, general) = settings::load(state).await?;
     let db = state.database.write();
-    if !dry_run {
+    // Generation waits until setup is finished, so an import in preparation
+    // does not race generated names (D10).
+    if !dry_run && general.setup_state == "done" {
         for e in hostnames::expire_pending(db, &general.render.reserved_names).await? {
             tracing::warn!("gate routing: {e}");
         }
     }
+    let instance = db::instance_id(db).await?;
     let panel = db::panel_snapshot(db).await?;
     let mut loaded = db::topology(db).await?;
     let clients = gate_clients(state, &loaded.gateways).await;
@@ -91,6 +141,8 @@ async fn pass(state: &State, dry_run: bool) -> Result<SyncReport, anyhow::Error>
         cloudflare: cf.as_ref(),
         persist: general.persist,
         dry_run,
+        instance: &instance,
+        removal_limit: (!mode.allow_removals).then_some(general.removal_limit),
     };
     let (report, live) = gate_sync::sync(&mut loaded.topo, &mut loaded.memory, input).await;
     if dry_run {
@@ -105,6 +157,10 @@ async fn pass(state: &State, dry_run: bool) -> Result<SyncReport, anyhow::Error>
         let error = match (live.get(&g.name), report.gateways.get(&g.name)) {
             (Some(Err(e)), _) => Some(e.clone()),
             (_, Some(o)) if o.error => Some(o.action.clone()),
+            (_, Some(o)) if !o.held.is_empty() => Some(format!(
+                "{} hostname removals held back (more than the removal limit); confirm with \"Sync and allow removals\"",
+                o.held.len()
+            )),
             _ if !report.blocked.is_empty() => Some(format!("not applied: {}", report.blocked.join("; "))),
             _ => None,
         };
@@ -177,7 +233,7 @@ pub async fn tick(state: State) -> Result<(), anyhow::Error> {
     let _ = tokio::time::timeout(Duration::from_secs(interval), KICK.notified()).await;
     // let the transaction that kicked us commit, and coalesce bursts
     tokio::time::sleep(Duration::from_millis(750)).await;
-    if let Err(e) = run_pass(&state, false).await {
+    if let Err(e) = run_pass(&state, Mode { dry_run: false, allow_removals: false }).await {
         tracing::warn!("gate routing pass failed: {e:#}");
     }
     Ok(())

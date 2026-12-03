@@ -6,8 +6,8 @@
 //! gateway (`Memory`) and stores the updated memory afterwards.
 
 use cloudflare_dns::{Batch, CloudflareClient, IdOnly};
-use gate_client::{GateClient, GateError};
-use gate_routing_core::dns::{plan_zone, DesiredRecord, DnsOp, ZoneState, COMMENT_PREFIX};
+use gate_client::{ConfigSnapshot, GateClient, GateError, Status};
+use gate_routing_core::dns::{owner_prefix, parse_ownership, plan_zone, DesiredRecord, DnsOp, ZoneState};
 use gate_routing_core::gateconfig::parse_gate_config;
 use gate_routing_core::graph::{has_errors, topo_order, validate, Issue, Severity};
 use gate_routing_core::model::{Detected, GatewayMode, PanelSnapshot, Topology};
@@ -42,20 +42,39 @@ pub type LiveMap = BTreeMap<String, Result<Live, String>>;
 
 /// Probes every gateway that has a client, filling `detected` on the topology
 /// (from memory when the gateway's API is unreachable).
+/// Gateways are probed concurrently, so unreachable ones cost one timeout
+/// per pass rather than one each.
 pub async fn probe(topo: &mut Topology, clients: &BTreeMap<String, GateClient>, memory: &Memory) -> LiveMap {
+    let mut set = tokio::task::JoinSet::new();
+    for g in &topo.gateways {
+        if let Some(client) = clients.get(&g.name) {
+            let (client, name) = (client.clone(), g.name.clone());
+            set.spawn(async move {
+                let r = async {
+                    let st = client.get_status().await?;
+                    let snap = client.get_config().await?;
+                    Ok::<(Status, ConfigSnapshot), GateError>((st, snap))
+                }
+                .await;
+                (name, r)
+            });
+        }
+    }
+    let mut results = HashMap::new();
+    while let Some(joined) = set.join_next().await {
+        if let Ok((name, r)) = joined {
+            results.insert(name, r);
+        }
+    }
+
     let mut out = BTreeMap::new();
     for g in topo.gateways.iter_mut() {
-        let Some(client) = clients.get(&g.name) else {
+        let Some(r) = results.remove(&g.name) else {
             g.detected = memory.get(&g.name).and_then(|m| m.detected.clone());
-            out.insert(g.name.clone(), Err("no API client configured".to_string()));
+            let why = if clients.contains_key(&g.name) { "probe task failed" } else { "no API client configured" };
+            out.insert(g.name.clone(), Err(why.to_string()));
             continue;
         };
-        let r = async {
-            let st = client.get_status().await?;
-            let snap = client.get_config().await?;
-            Ok::<_, GateError>((st, snap))
-        }
-        .await;
         match r {
             Ok((st, snap)) => match parse_gate_config(&snap.payload, Some(st.version.clone())) {
                 Ok(parsed) => {
@@ -123,6 +142,12 @@ pub struct GatewayOutcome {
     pub deferred: Vec<String>,
     /// Hostnames forwarded to only some of their next hops.
     pub partial: Vec<String>,
+    /// Hostnames kept on the gateway because removing them all at once would
+    /// exceed the removal limit (see `SyncInput::removal_limit`).
+    pub held: Vec<String>,
+    /// Invalid hostnames whose existing routes are kept until they are fixed
+    /// or deleted (a settings or target change must not silently unroute them).
+    pub kept_invalid: Vec<String>,
     pub warnings: Vec<String>,
     /// The routes the gateway should have after this pass (after gating).
     #[serde(skip)]
@@ -137,12 +162,22 @@ pub fn hosts(routes: &[LiteRoute]) -> BTreeSet<String> {
         .collect()
 }
 
+/// Inserts `r` before the first catch-all route (Gate matches in order).
+fn insert_before_catch_all(routes: &mut Vec<LiteRoute>, r: LiteRoute) {
+    let at = routes.iter().position(|x| x.is_catch_all()).unwrap_or(routes.len());
+    routes.insert(at, r);
+}
+
 /// Applies rendered routes to every managed gateway, inner gateways first.
 ///
 /// A hop route only lists next hops that already carry the hostname: a hop
 /// without it would answer with its catch-all, and Gate does not fail over
 /// on that. A hostname no next hop carries yet is deferred (an existing
 /// route is kept as is). Returns the hosts each gateway carries afterwards.
+///
+/// With `removal_limit`, a managed gateway that would lose more hostnames
+/// than that in one pass keeps them all (`held`) until a pass without a limit.
+#[allow(clippy::too_many_arguments)]
 pub async fn apply_gateways(
     topo: &Topology,
     plan: &Plan,
@@ -151,10 +186,18 @@ pub async fn apply_gateways(
     clients: &BTreeMap<String, GateClient>,
     persist: bool,
     dry_run: bool,
+    removal_limit: Option<usize>,
 ) -> (BTreeMap<String, BTreeSet<String>>, BTreeMap<String, GatewayOutcome>) {
     let mut applied: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut outcomes = BTreeMap::new();
     let order: Vec<String> = topo_order(topo).into_iter().rev().collect();
+    let invalid: BTreeSet<String> = plan
+        .rendered
+        .hostnames
+        .iter()
+        .filter(|h| matches!(h.state, HostnameState::Invalid(_)))
+        .map(|h| h.hostname.trim().trim_end_matches('.').to_ascii_lowercase())
+        .collect();
 
     for name in order {
         let Some(g) = topo.gateway(&name) else { continue };
@@ -189,7 +232,9 @@ pub async fn apply_gateways(
             if ready.is_empty() {
                 out.deferred.push(h.clone());
                 if let Some(old) = lv.routes.iter().find(|x| x.host.iter().any(|y| y.eq_ignore_ascii_case(&h))) {
-                    desired.push(old.clone());
+                    if !desired.contains(old) {
+                        desired.push(old.clone());
+                    }
                 }
                 continue;
             }
@@ -203,6 +248,30 @@ pub async fn apply_gateways(
                 r.strategy = (r.backend.len() > 1).then(|| "sequential".to_string());
             }
             desired.push(r);
+        }
+        if !invalid.is_empty() {
+            let have = hosts(&desired);
+            for old in lv.routes.iter().filter(|x| !x.is_catch_all()) {
+                let names: Vec<String> = old.host.iter().map(|h| h.to_ascii_lowercase()).collect();
+                if names.iter().any(|h| invalid.contains(h) && !have.contains(h)) && !desired.contains(old) {
+                    out.kept_invalid.extend(names.into_iter().filter(|h| invalid.contains(h)));
+                    insert_before_catch_all(&mut desired, old.clone());
+                }
+            }
+        }
+        if let Some(limit) = removal_limit.filter(|_| g.mode == GatewayMode::Managed) {
+            let keep = hosts(&desired);
+            let removed: Vec<String> = live_hosts.difference(&keep).cloned().collect();
+            if removed.len() > limit {
+                for h in &removed {
+                    if let Some(old) = lv.routes.iter().find(|x| !x.is_catch_all() && x.host.iter().any(|y| y.eq_ignore_ascii_case(h))) {
+                        if !desired.contains(old) {
+                            insert_before_catch_all(&mut desired, old.clone());
+                        }
+                    }
+                }
+                out.held = removed;
+            }
         }
         out.desired = desired.clone();
 
@@ -277,6 +346,9 @@ pub struct DnsOutcome {
     pub ops: Vec<(String, DnsOp)>,
     /// Failures, with the hostname they concern when known.
     pub errors: Vec<(Option<Uuid>, String)>,
+    /// Deletions skipped because a zone would lose more records than the
+    /// removal limit allows in one pass.
+    pub held: Vec<String>,
 }
 
 pub async fn resolve_target(cf: &CloudflareClient, topo: &Topology, name: &str) -> Vec<IpAddr> {
@@ -309,17 +381,32 @@ fn op_hostname(op: &DnsOp) -> Option<Uuid> {
     }
 }
 
+/// How a DNS pass runs.
+#[derive(Debug, Clone, Copy)]
+pub struct DnsOptions<'a> {
+    /// This installation's instance id (see `dns::owner_prefix`).
+    pub instance: &'a str,
+    pub removal_limit: Option<usize>,
+    pub dry_run: bool,
+}
+
 /// Plans (and unless `dry_run`, executes) DNS for every zone. Creation,
 /// adoption, conversion and retargeting only happen for live hostnames;
 /// existing records of hostnames that are temporarily not live are kept.
+///
+/// Cloudflare calls per pass: one listing of this installation's records
+/// per zone, plus one lookup by name for each live hostname that has no
+/// record yet (new, or in conflict).
 pub async fn dns_phase(
     cf: &CloudflareClient,
     topo: &Topology,
     plan: &Plan,
     live: &BTreeSet<String>,
-    dry_run: bool,
+    opts: DnsOptions<'_>,
 ) -> DnsOutcome {
     let mut outcome = DnsOutcome::default();
+    let prefix = owner_prefix(opts.instance);
+    let dry_run = opts.dry_run;
 
     // group by CF zone id (several configured zone names may share one)
     let mut by_zone: BTreeMap<String, Vec<DesiredRecord>> = BTreeMap::new();
@@ -327,10 +414,9 @@ pub async fn dns_phase(
     for z in &topo.zones {
         by_zone.entry(z.cf_zone_id.clone()).or_default();
     }
+    // Invalid hostnames stay in `desired` (never live), so their existing
+    // records are kept rather than deleted as orphans.
     for h in &plan.rendered.hostnames {
-        if matches!(h.state, HostnameState::Invalid(_)) {
-            continue;
-        }
         let Some(zname) = &h.zone else { continue };
         let Some(zone) = topo.zones.iter().find(|z| &z.name == zname) else { continue };
         let adoptable = topo.hostnames.iter().any(|x| x.id == h.id && x.adopt_dns);
@@ -346,7 +432,7 @@ pub async fn dns_phase(
     }
 
     for (zone_id, desired) in by_zone {
-        let managed = match cf.list_by_comment_prefix(&zone_id, COMMENT_PREFIX).await {
+        let managed = match cf.list_by_comment_prefix(&zone_id, &prefix).await {
             Ok(m) => m,
             Err(e) => {
                 for d in &desired {
@@ -359,28 +445,49 @@ pub async fn dns_phase(
             }
         };
         let mut at_names = HashMap::new();
+        let mut lookup_failed = BTreeSet::new();
         for d in &desired {
-            if managed.iter().any(|m| m.name.eq_ignore_ascii_case(&d.name)) && !live_ids.contains(&d.hostname_id) {
+            // Only live hostnames get records created, and one that already
+            // owns its record needs no lookup (a CNAME excludes other records).
+            let owns = managed.iter().any(|m| {
+                parse_ownership(m.comment.as_deref(), &prefix).flatten() == Some(d.hostname_id)
+                    && m.name.trim_end_matches('.').eq_ignore_ascii_case(&d.name)
+            });
+            if owns || !live_ids.contains(&d.hostname_id) {
                 continue;
             }
             match cf.list_by_name(&zone_id, &d.name).await {
                 Ok(recs) => {
                     at_names.insert(d.name.clone(), recs);
                 }
-                Err(e) => outcome.errors.push((Some(d.hostname_id), format!("{}: {e}", d.name))),
+                Err(e) => {
+                    // without knowing what is at the name, plan nothing for it
+                    lookup_failed.insert(d.hostname_id);
+                    outcome.errors.push((Some(d.hostname_id), format!("{}: {e}", d.name)))
+                }
             }
         }
         let mut target_addrs = HashMap::new();
-        for d in desired.iter().filter(|d| d.adoptable) {
+        let has_address_records = |name: &str| {
+            at_names.get(name).map(|v| v.iter().any(|r| r.rtype == "A" || r.rtype == "AAAA")).unwrap_or(false)
+        };
+        for d in desired.iter().filter(|d| d.adoptable && has_address_records(&d.name)) {
             if !target_addrs.contains_key(&d.target) {
                 target_addrs.insert(d.target.clone(), resolve_target(cf, topo, &d.target).await);
             }
         }
         let state = ZoneState { managed, at_names };
-        for op in plan_zone(&desired, &state, &target_addrs) {
+        let ops = plan_zone(&desired, &state, &target_addrs, &prefix);
+        let deletes = ops.iter().filter(|o| matches!(o, DnsOp::Delete { .. })).count();
+        let hold_deletes = opts.removal_limit.is_some_and(|l| deletes > l);
+        if hold_deletes {
+            outcome.held.push(format!("zone {zone_id}: {deletes} record deletions"));
+        }
+        for op in ops {
             let gated = match &op {
-                DnsOp::Delete { .. } | DnsOp::Conflict { .. } => false,
-                other => op_hostname(other).map(|id| !live_ids.contains(&id)).unwrap_or(false),
+                DnsOp::Delete { .. } => hold_deletes,
+                DnsOp::Conflict { .. } => false,
+                other => op_hostname(other).map(|id| !live_ids.contains(&id) || lookup_failed.contains(&id)).unwrap_or(false),
             };
             if gated {
                 continue;
@@ -434,6 +541,9 @@ pub struct SyncReport {
     pub gateways: BTreeMap<String, GatewayOutcome>,
     pub live_hostnames: BTreeSet<String>,
     pub dns: DnsOutcome,
+    /// Removals held back by the removal limit; a pass with
+    /// `removal_limit: None` (an admin's confirmation) carries them out.
+    pub held: Vec<String>,
     /// Per-hostname render state (routable/unroutable/invalid, carriers, …).
     pub hostnames: Vec<gate_routing_core::render::HostnamePlan>,
 }
@@ -446,6 +556,11 @@ pub struct SyncInput<'a> {
     /// Ask Gate to write applied routes back to its config file.
     pub persist: bool,
     pub dry_run: bool,
+    /// Tags this installation's DNS records (see `dns::owner_prefix`).
+    pub instance: &'a str,
+    /// Most hostnames a gateway, or records a zone, may lose in one pass
+    /// before the pass holds those removals for confirmation. `None` = no limit.
+    pub removal_limit: Option<usize>,
 }
 
 /// One full pass. `topo.gateways[*].detected` is filled in place and
@@ -458,14 +573,22 @@ pub async fn sync(topo: &mut Topology, memory: &mut Memory, input: SyncInput<'_>
     if !report.blocked.is_empty() {
         return (report, live);
     }
-    let (applied, outcomes) = apply_gateways(topo, &p, &live, memory, input.clients, input.persist, input.dry_run).await;
+    let (applied, outcomes) =
+        apply_gateways(topo, &p, &live, memory, input.clients, input.persist, input.dry_run, input.removal_limit).await;
     if !input.dry_run {
         remember(memory, topo, &live, &applied);
+    }
+    for (name, o) in &outcomes {
+        if !o.held.is_empty() {
+            report.held.push(format!("{name}: {} hostname routes", o.held.len()));
+        }
     }
     report.gateways = outcomes;
     report.live_hostnames = live_hostnames(topo, &p, &applied);
     if let Some(cf) = input.cloudflare {
-        report.dns = dns_phase(cf, topo, &p, &report.live_hostnames, input.dry_run).await;
+        let opts = DnsOptions { instance: input.instance, removal_limit: input.removal_limit, dry_run: input.dry_run };
+        report.dns = dns_phase(cf, topo, &p, &report.live_hostnames, opts).await;
+        report.held.extend(report.dns.held.iter().cloned());
     }
     (report, live)
 }

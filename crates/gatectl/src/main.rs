@@ -39,6 +39,9 @@ enum Cmd {
         /// Keep reconciling every N seconds.
         #[arg(long)]
         watch: Option<u64>,
+        /// Carry out removals beyond `settings.removal_limit`.
+        #[arg(long)]
+        allow_removals: bool,
     },
     /// Print the desired lite.routes for one gateway as YAML.
     Render { gateway: String },
@@ -181,7 +184,7 @@ async fn run(cli: Cli) -> Result<()> {
                 );
             }
             println!("\ngateways:");
-            let (applied, outcomes) = apply_gateways(&topo, &p, &live, &state.gateways, &clients, cfg.persist(), true).await;
+            let (applied, outcomes) = apply_gateways(&topo, &p, &live, &state.gateways, &clients, cfg.persist(), true, None).await;
             for g in &topo.gateways {
                 let o = &outcomes[&g.name];
                 println!("  {} [{}]", g.name, o.action);
@@ -199,7 +202,10 @@ async fn run(cli: Cli) -> Result<()> {
             }
             let live_hosts = live_hostnames(&topo, &p, &applied);
             let dns = match cloudflare(&cfg) {
-                Some(cf) => dns_phase(&cf, &topo, &p, &live_hosts, true).await,
+                Some(cf) => {
+                    let opts = DnsOptions { instance: instance(&cfg), removal_limit: None, dry_run: true };
+                    dns_phase(&cf, &topo, &p, &live_hosts, opts).await
+                }
                 None => DnsOutcome::default(),
             };
             println!("\ndns (after the routes above are applied):");
@@ -213,7 +219,7 @@ async fn run(cli: Cli) -> Result<()> {
                 println!("  ERROR {e}");
             }
         }
-        Cmd::Apply { watch } => loop {
+        Cmd::Apply { watch, allow_removals } => loop {
             let (cfg, snap, mut topo) = load_all(&cli).await?;
             let spath = state_path(&cli, &cfg);
             let mut state = State::load(&spath);
@@ -227,6 +233,8 @@ async fn run(cli: Cli) -> Result<()> {
                 cloudflare: cf.as_ref(),
                 persist: cfg.persist(),
                 dry_run: false,
+                instance: instance(&cfg),
+                removal_limit: if *allow_removals { None } else { Some(cfg.settings.removal_limit.unwrap_or(10)) },
             };
             let (report, _live) = sync(&mut topo, &mut state.gateways, input).await;
             if !report.blocked.is_empty() {

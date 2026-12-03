@@ -7,7 +7,6 @@ import {
   Group,
   MultiSelect,
   NumberInput,
-  Paper,
   PasswordInput,
   Select,
   Stack,
@@ -16,95 +15,10 @@ import {
   Tabs,
   Text,
   TextInput,
-  Title,
 } from '@mantine/core';
-import { type ReactNode, useCallback, useEffect, useState } from 'react';
-import { httpErrorToHuman } from '@/api/axios.ts';
+import { useEffect, useState } from 'react';
 import { api, type Json } from './api.ts';
-
-// ---- shared bits -----------------------------------------------------------
-
-function useLoad<T>(load: () => Promise<T>, deps: unknown[] = []) {
-  const [data, setData] = useState<T | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const reload = useCallback(() => {
-    load()
-      .then((d) => {
-        setData(d);
-        setError(null);
-      })
-      .catch((e) => setError(httpErrorToHuman(e)));
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, deps);
-  useEffect(() => reload(), [reload]);
-  return { data, error, reload };
-}
-
-function useAction() {
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [message, setMessage] = useState<string | null>(null);
-  const run = async (fn: () => Promise<unknown>, ok?: string) => {
-    setBusy(true);
-    setError(null);
-    setMessage(null);
-    try {
-      await fn();
-      if (ok) setMessage(ok);
-      return true;
-    } catch (e) {
-      setError(httpErrorToHuman(e));
-      return false;
-    } finally {
-      setBusy(false);
-    }
-  };
-  const feedback = (
-    <>
-      {error && (
-        <Alert color='red' withCloseButton onClose={() => setError(null)}>
-          {error}
-        </Alert>
-      )}
-      {message && (
-        <Alert color='green' withCloseButton onClose={() => setMessage(null)}>
-          {message}
-        </Alert>
-      )}
-    </>
-  );
-  return { busy, run, feedback };
-}
-
-function Section({ title, children, right }: { title: string; children: ReactNode; right?: ReactNode }) {
-  return (
-    <Paper withBorder p='md'>
-      <Stack gap='sm'>
-        <Group justify='space-between'>
-          <Title order={4}>{title}</Title>
-          {right}
-        </Group>
-        {children}
-      </Stack>
-    </Paper>
-  );
-}
-
-const stateColor: Record<string, string> = {
-  synced: 'green',
-  pending: 'yellow',
-  conflict: 'red',
-  error: 'red',
-  external: 'gray',
-};
-
-function when(ts?: string | null) {
-  return ts ? new Date(ts).toLocaleString() : '-';
-}
-
-function LoadError({ error }: { error: string | null }) {
-  return error ? <Alert color='red'>{error}</Alert> : null;
-}
+import { LoadError, Section, stateColor, useAction, useLoad, when } from './ui.tsx';
 
 // ---- overview --------------------------------------------------------------
 
@@ -234,6 +148,34 @@ function Overview({ goTo }: { goTo: (tab: string) => void }) {
           </Text>
         )}
         {s?.last_pass?.error && <Alert color='red'>{s.last_pass.error}</Alert>}
+        {(report?.held ?? []).length > 0 && (
+          <Alert color='orange' title='Removals held back'>
+            <Stack gap='xs'>
+              <Text size='sm'>
+                The last pass would have removed more than {s?.removal_limit ?? 'the configured number of'} routes or DNS
+                records at once, so it kept them. Check <i>Preview next pass</i>; if the removals are intended, confirm them.
+              </Text>
+              {report.held.map((h: string) => (
+                <div key={h}>{h}</div>
+              ))}
+              <Group>
+                <Button
+                  size='xs'
+                  color='orange'
+                  loading={action.busy}
+                  onClick={() =>
+                    action.run(async () => {
+                      await api.post('/sync', { allow_removals: true });
+                      status.reload();
+                    }, 'Sync finished; the held removals were carried out.')
+                  }
+                >
+                  Sync and allow removals
+                </Button>
+              </Group>
+            </Stack>
+          </Alert>
+        )}
         {(report?.blocked ?? []).length > 0 && (
           <Alert color='red' title='Nothing is applied until these are fixed'>
             {report.blocked.map((b: string) => (
@@ -269,11 +211,18 @@ function PlanView({ plan }: { plan: Json }) {
               <Table.Td>
                 {o.deferred.length > 0 && <div>deferred: {o.deferred.join(', ')}</div>}
                 {o.partial.length > 0 && <div>ready hops only: {o.partial.join(', ')}</div>}
+                {(o.held ?? []).length > 0 && <div>removal held back: {o.held.join(', ')}</div>}
+                {(o.kept_invalid ?? []).length > 0 && <div>kept while invalid: {o.kept_invalid.join(', ')}</div>}
               </Table.Td>
             </Table.Tr>
           ))}
         </Table.Tbody>
       </Table>
+      {(plan.held ?? []).length > 0 && (
+        <Alert color='orange' title='These removals would be held back'>
+          {plan.held.join('\n')}
+        </Alert>
+      )}
       <Text fw={500}>DNS</Text>
       {(plan.dns?.ops ?? []).length === 0 ? (
         <Text size='sm'>in sync</Text>
@@ -1272,8 +1221,18 @@ function Settings() {
         />
         <TextInput
           label='API base URL'
+          description='Changing it requires entering the token again.'
           value={general.cloudflare_api_base}
           onChange={(e) => setGeneral({ ...general, cloudflare_api_base: e.currentTarget.value })}
+        />
+        <TextInput
+          label='Installation id'
+          description={
+            'Tags the DNS records this panel owns (comment "calagopus-gate:<id>:…"). Records with another id are never ' +
+            'modified, so a staging panel can share a zone with production. Set in the gate_meta table.'
+          }
+          value={loaded.data?.instance_id ?? ''}
+          readOnly
         />
       </Section>
       <Section title='Hostnames and sync'>
@@ -1290,6 +1249,13 @@ function Settings() {
           max={3600}
           value={general.sync_interval_secs}
           onChange={(v) => setGeneral({ ...general, sync_interval_secs: Number(v) || 30 })}
+        />
+        <NumberInput
+          label='Removal limit'
+          description='Most routes a gateway, or DNS records a zone, may lose in one background pass. Larger removals wait for confirmation on the Overview tab.'
+          min={0}
+          value={general.removal_limit}
+          onChange={(v) => setGeneral({ ...general, removal_limit: Math.max(0, Number(v) || 0) })}
         />
         <Switch
           label="Write applied routes to the gateways' config files"

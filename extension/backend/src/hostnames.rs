@@ -5,7 +5,7 @@ use crate::db;
 use gate_routing_core::hostname::{hostname_in_zone, normalize_hostname, resolve_zone};
 use gate_routing_core::model::{RouteOverrides, Zone};
 use shared::response::DisplayError;
-use sqlx::{PgPool, Row};
+use sqlx::PgPool;
 use uuid::Uuid;
 
 pub fn bad(msg: impl Into<String>) -> anyhow::Error {
@@ -22,6 +22,9 @@ pub struct NewHostname {
     pub overrides: RouteOverrides,
     pub source: &'static str,
     pub adopt_dns: bool,
+    /// Only insert while the server is still in the pending queue (used by
+    /// generation, so it cannot race an admin's assignment).
+    pub only_if_pending: bool,
 }
 
 async fn zones_model(db: &PgPool) -> Result<(Vec<db::ZoneRow>, Vec<Zone>), anyhow::Error> {
@@ -33,24 +36,16 @@ async fn zones_model(db: &PgPool) -> Result<(Vec<db::ZoneRow>, Vec<Zone>), anyho
     Ok((rows, zones))
 }
 
-pub async fn hostname_limit(db: &PgPool, server: Uuid) -> Result<(i32, i64), anyhow::Error> {
-    let row = sqlx::query(
-        "SELECT s.gate_hostname_limit, (SELECT count(*) FROM gate_hostnames h WHERE h.server_uuid = s.uuid) AS used \
-         FROM servers s WHERE s.uuid = $1",
-    )
-    .bind(server)
-    .fetch_optional(db)
-    .await?
-    .ok_or_else(|| bad("server not found"))?;
-    Ok((row.try_get(0)?, row.try_get(1)?))
-}
-
 /// Validates and inserts a hostname; clears the server's pending entry.
 pub async fn create(db: &PgPool, reserved: &[String], new: NewHostname) -> Result<Uuid, anyhow::Error> {
     let hostname = normalize_hostname(&new.hostname, reserved).map_err(|e| bad(e.to_string()))?;
-    let (limit, used) = hostname_limit(db, new.server).await?;
-    if used >= limit as i64 {
-        return Err(bad(format!("this server already has {used} of {limit} hostname(s); raise its hostname limit first")));
+    // An edge target's own name is operator-managed (A/AAAA to the gateways).
+    let is_target: Option<(i64,)> = sqlx::query_as("SELECT 1::bigint FROM gate_edge_targets WHERE name = $1")
+        .bind(&hostname)
+        .fetch_optional(db)
+        .await?;
+    if is_target.is_some() {
+        return Err(bad(format!("{hostname} is an edge target name")));
     }
     let (zone_rows, zones) = zones_model(db).await?;
     let target = match new.target {
@@ -78,6 +73,31 @@ pub async fn create(db: &PgPool, reserved: &[String], new: NewHostname) -> Resul
     }
     let dns_state = if resolve_zone(&hostname, &zones).is_some() { "pending" } else { "external" };
     let mut tx = db.begin().await?;
+    // Lock the server row so concurrent assignments cannot both pass the limit.
+    let limit: (i32,) = sqlx::query_as("SELECT gate_hostname_limit FROM servers WHERE uuid = $1 FOR UPDATE")
+        .bind(new.server)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| bad("server not found"))?;
+    let used: (i64,) = sqlx::query_as("SELECT count(*) FROM gate_hostnames WHERE server_uuid = $1")
+        .bind(new.server)
+        .fetch_one(&mut *tx)
+        .await?;
+    if used.0 >= limit.0 as i64 {
+        return Err(bad(format!(
+            "this server already has {} of {} hostname(s); raise its hostname limit first",
+            used.0, limit.0
+        )));
+    }
+    let was_pending = sqlx::query("DELETE FROM gate_pending_hostnames WHERE server_uuid = $1")
+        .bind(new.server)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected()
+        > 0;
+    if new.only_if_pending && !was_pending {
+        return Err(bad("server is no longer waiting for a hostname"));
+    }
     let id: (Uuid,) = sqlx::query_as(
         "INSERT INTO gate_hostnames (server_uuid, hostname, source, target_uuid, allocation_uuid, route_overrides, adopt_dns, dns_state) \
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING uuid",
@@ -97,18 +117,22 @@ pub async fn create(db: &PgPool, reserved: &[String], new: NewHostname) -> Resul
         sqlx::Error::Database(d) if d.is_foreign_key_violation() => bad("unknown edge target"),
         _ => e.into(),
     })?;
-    sqlx::query("DELETE FROM gate_pending_hostnames WHERE server_uuid = $1").bind(new.server).execute(&mut *tx).await?;
     tx.commit().await?;
     Ok(id.0)
 }
 
-/// `<uuid_short>.<default zone>` (D4), used after the grace period or on request.
-pub async fn generate(db: &PgPool, reserved: &[String], server: Uuid) -> Result<Uuid, anyhow::Error> {
-    let zone = db::zones(db)
+/// The zone generated hostnames go in.
+pub async fn default_zone(db: &PgPool) -> Result<db::ZoneRow, anyhow::Error> {
+    db::zones(db)
         .await?
         .into_iter()
-        .max_by_key(|z| z.is_default)
-        .ok_or_else(|| bad("no zone configured to generate hostnames in"))?;
+        .find(|z| z.is_default)
+        .ok_or_else(|| bad("no default zone is set; mark a zone as default to generate hostnames"))
+}
+
+/// `<uuid_short>.<default zone>` (D4), used after the grace period or on request.
+pub async fn generate(db: &PgPool, reserved: &[String], server: Uuid) -> Result<Uuid, anyhow::Error> {
+    let zone = default_zone(db).await?;
     let short: (String,) = sqlx::query_as("SELECT lpad(to_hex(uuid_short), 8, '0') FROM servers WHERE uuid = $1")
         .bind(server)
         .fetch_optional(db)
@@ -125,6 +149,7 @@ pub async fn generate(db: &PgPool, reserved: &[String], server: Uuid) -> Result<
             overrides: RouteOverrides::default(),
             source: "generated",
             adopt_dns: false,
+            only_if_pending: true,
         },
     )
     .await
@@ -140,6 +165,9 @@ pub async fn expire_pending(db: &PgPool, reserved: &[String]) -> Result<Vec<Stri
     let mut errors = Vec::new();
     for (server,) in due {
         if let Err(e) = generate(db, reserved, server).await {
+            if e.to_string().contains("no longer waiting") {
+                continue; // an admin assigned one in the meantime
+            }
             // keep it pending, but stop retrying every pass
             sqlx::query("UPDATE gate_pending_hostnames SET deadline = NULL, note = $2 WHERE server_uuid = $1")
                 .bind(server)

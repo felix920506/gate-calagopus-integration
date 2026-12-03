@@ -52,6 +52,13 @@ pub struct CloudflareConfig {
     #[serde(default = "default_cf_base")]
     pub api_base: String,
     pub token_env: String,
+    /// Tags this installation's records (`calagopus-gate:<instance>:<id>`);
+    /// records with another instance's tag are never touched.
+    #[serde(default = "default_instance")]
+    pub instance: String,
+}
+fn default_instance() -> String {
+    "gatectl".to_string()
 }
 fn default_cf_base() -> String {
     cloudflare_dns::DEFAULT_API_BASE.to_string()
@@ -64,6 +71,9 @@ pub struct Settings {
     pub render: RenderSettings,
     /// Pass `persist: true` to ApplyConfig.
     pub persist: Option<bool>,
+    /// Most hostnames a gateway, or records a zone, may lose in one `apply`
+    /// before it holds them back (`--allow-removals` overrides). Default 10.
+    pub removal_limit: Option<usize>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -119,6 +129,11 @@ pub struct HostnameConfig {
 pub fn load(path: &Path) -> Result<Config> {
     let raw = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
     let cfg: Config = serde_yaml::from_str(&raw).with_context(|| format!("parsing {}", path.display()))?;
+    if let Some(c) = &cfg.cloudflare {
+        if !gate_routing_core::dns::valid_instance(&c.instance) {
+            bail!("cloudflare.instance must be 1-32 characters of a-z, 0-9 and '-'");
+        }
+    }
     Ok(cfg)
 }
 

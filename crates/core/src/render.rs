@@ -108,8 +108,9 @@ pub fn render(topo: &Topology, panel: &PanelSnapshot, settings: &RenderSettings)
     let mut next_hops = BTreeMap::new();
     let mut seen = BTreeSet::new();
 
-    let mut reserved = settings.reserved_names.clone();
-    reserved.extend(topo.targets.iter().map(|t| t.name.clone()));
+    // Edge target names themselves are operator-managed; names under them are fine.
+    let target_names: BTreeSet<String> =
+        topo.targets.iter().map(|t| t.name.trim_end_matches('.').to_ascii_lowercase()).collect();
 
     let mut hostnames = topo.hostnames.clone();
     hostnames.sort_by(|a, b| a.hostname.cmp(&b.hostname));
@@ -131,10 +132,18 @@ pub fn render(topo: &Topology, panel: &PanelSnapshot, settings: &RenderSettings)
             plan.state = HostnameState::Invalid(why);
         };
 
-        let name = match normalize_hostname(&h.hostname, &reserved) {
+        let name = match normalize_hostname(&h.hostname, &settings.reserved_names) {
+            Ok(n) if target_names.contains(&n) => Err(format!("`{n}` is an edge target name")),
+            Ok(n) => Ok(n),
+            Err(e) => Err(e.to_string()),
+        };
+        let name = match name {
             Ok(n) => n,
             Err(e) => {
-                invalid(&mut plan, &mut issues, e.to_string());
+                // keep the zone so the DNS phase keeps (not deletes) its record
+                let loose = h.hostname.trim().trim_end_matches('.').to_ascii_lowercase();
+                plan.zone = resolve_zone(&loose, &topo.zones).map(|z| z.name.clone());
+                invalid(&mut plan, &mut issues, e);
                 plans.push(plan);
                 continue;
             }

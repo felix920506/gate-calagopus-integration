@@ -88,13 +88,13 @@ pub struct GateClient {
 }
 
 impl GateClient {
-    pub fn new(base_url: &str, token: Option<String>) -> Self {
+    /// Fails only if the HTTP client cannot be built (e.g. no TLS roots).
+    pub fn new(base_url: &str, token: Option<String>) -> Result<Self, GateError> {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(10))
             .connect_timeout(Duration::from_secs(5))
-            .build()
-            .expect("reqwest client");
-        Self { base: base_url.trim_end_matches('/').to_string(), token, http }
+            .build()?;
+        Ok(Self { base: base_url.trim_end_matches('/').to_string(), token, http })
     }
 
     async fn call<Req: Serialize, Resp: DeserializeOwned>(&self, rpc: &str, req: &Req) -> Result<Resp, GateError> {

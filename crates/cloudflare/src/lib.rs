@@ -90,12 +90,12 @@ pub struct CloudflareClient {
 }
 
 impl CloudflareClient {
-    pub fn new(base: &str, token: String) -> Self {
+    /// Fails only if the HTTP client cannot be built (e.g. no TLS roots).
+    pub fn new(base: &str, token: String) -> Result<Self, CfError> {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(20))
-            .build()
-            .expect("reqwest client");
-        Self { base: base.trim_end_matches('/').to_string(), token, http }
+            .build()?;
+        Ok(Self { base: base.trim_end_matches('/').to_string(), token, http })
     }
 
     async fn send<T: DeserializeOwned>(&self, rb: reqwest::RequestBuilder) -> Result<(T, Option<ResultInfo>), CfError> {

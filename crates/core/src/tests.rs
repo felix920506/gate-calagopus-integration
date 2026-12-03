@@ -198,8 +198,17 @@ fn unroutable_and_invalid_hostnames() {
     assert!(matches!(&r.plan("wrong.play.example.com").unwrap().state, HostnameState::Unroutable(m) if m.contains("cannot reach")));
     assert!(matches!(&r.plan("broken.play.example.com").unwrap().state, HostnameState::Unroutable(m) if m.contains("gate_backend_host")));
     assert!(r.hostnames.iter().any(|h| matches!(&h.state, HostnameState::Invalid(m) if m.contains("duplicate"))));
-    assert!(r.hostnames.iter().any(|h| matches!(&h.state, HostnameState::Invalid(m) if m.contains("reserved"))));
+    assert!(r.hostnames.iter().any(|h| matches!(&h.state, HostnameState::Invalid(m) if m.contains("edge target name"))));
+    // the invalid edge-target hostname keeps its zone, so DNS keeps (not deletes) its record
+    assert!(r.plan("edge-eu.play.example.com").is_none_or(|p| p.zone.is_some()));
+    assert!(r.hostnames.iter().filter(|h| matches!(h.state, HostnameState::Invalid(_))).all(|h| h.zone.is_some()));
     assert!(!r.routes["gw-in-1"].iter().any(|x| x.host == ["wrong.play.example.com"]));
+
+    // names below an edge target are ordinary hostnames
+    let mut t = topo();
+    t.hostnames.push(hostname("mc.edge-eu.play.example.com", S_CREA, "edge-eu.play.example.com"));
+    let r = render(&t, &panel(), &RenderSettings::default());
+    assert!(!matches!(r.plan("mc.edge-eu.play.example.com").unwrap().state, HostnameState::Invalid(_)));
 }
 
 #[test]

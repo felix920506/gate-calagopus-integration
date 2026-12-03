@@ -10,13 +10,28 @@ use uuid::Uuid;
 
 pub const COMMENT_PREFIX: &str = "calagopus-gate:";
 
-pub fn ownership_comment(id: Uuid) -> String {
-    format!("{COMMENT_PREFIX}{id}")
+/// Comment prefix of the records one installation owns:
+/// `calagopus-gate:<instance>:`. The instance id keeps two installations
+/// (say staging and production) that share a zone from deleting each
+/// other's records: a record with another instance's tag is foreign.
+pub fn owner_prefix(instance: &str) -> String {
+    format!("{COMMENT_PREFIX}{instance}:")
 }
 
-pub fn parse_ownership(comment: Option<&str>) -> Option<Option<Uuid>> {
+/// Instance ids are short and safe to embed in a comment and a query string.
+pub fn valid_instance(instance: &str) -> bool {
+    (1..=32).contains(&instance.len())
+        && instance.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+pub fn ownership_comment(prefix: &str, id: Uuid) -> String {
+    format!("{prefix}{id}")
+}
+
+/// `None`: not ours. `Some(None)`: ours but unparseable (treated as orphan).
+pub fn parse_ownership(comment: Option<&str>, prefix: &str) -> Option<Option<Uuid>> {
     let c = comment?;
-    let rest = c.strip_prefix(COMMENT_PREFIX)?;
+    let rest = c.strip_prefix(prefix)?;
     Some(rest.trim().parse().ok())
 }
 
@@ -57,7 +72,7 @@ pub struct NewRecord {
 }
 
 impl NewRecord {
-    pub fn cname(d: &DesiredRecord) -> Self {
+    pub fn cname(d: &DesiredRecord, prefix: &str) -> Self {
         Self {
             name: d.name.clone(),
             rtype: "CNAME".into(),
@@ -65,7 +80,7 @@ impl NewRecord {
             // Cloudflare's proxy cannot carry Minecraft TCP: always DNS-only.
             proxied: false,
             ttl: 1,
-            comment: ownership_comment(d.hostname_id),
+            comment: ownership_comment(prefix, d.hostname_id),
         }
     }
 }
@@ -100,7 +115,7 @@ impl DnsOp {
 /// What is currently in the zone.
 #[derive(Debug, Clone, Default)]
 pub struct ZoneState {
-    /// Records whose comment starts with `COMMENT_PREFIX`.
+    /// Records whose comment starts with this installation's `owner_prefix`.
     pub managed: Vec<DnsRecord>,
     /// All records at the desired names (managed or not).
     pub at_names: HashMap<String, Vec<DnsRecord>>,
@@ -116,6 +131,7 @@ pub fn plan_zone(
     desired: &[DesiredRecord],
     state: &ZoneState,
     target_addrs: &HashMap<String, Vec<IpAddr>>,
+    prefix: &str,
 ) -> Vec<DnsOp> {
     let mut ops = Vec::new();
     let desired_ids: HashSet<Uuid> = desired.iter().map(|d| d.hostname_id).collect();
@@ -124,7 +140,10 @@ pub fn plan_zone(
     let mut by_owner: BTreeMap<Uuid, &DnsRecord> = BTreeMap::new();
     let mut deleting: HashSet<&str> = HashSet::new();
     for r in &state.managed {
-        match parse_ownership(r.comment.as_deref()).flatten() {
+        if parse_ownership(r.comment.as_deref(), prefix).is_none() {
+            continue; // not ours (the caller's filter should already exclude it)
+        }
+        match parse_ownership(r.comment.as_deref(), prefix).flatten() {
             Some(id) if desired_ids.contains(&id) && !by_owner.contains_key(&id) => {
                 by_owner.insert(id, r);
             }
@@ -140,7 +159,7 @@ pub fn plan_zone(
     }
 
     for d in desired {
-        let want = NewRecord::cname(d);
+        let want = NewRecord::cname(d, prefix);
         if let Some(m) = by_owner.get(&d.hostname_id) {
             if eq_name(&m.name, &d.name) {
                 let same = m.rtype == "CNAME" && eq_name(&m.content, &d.target) && !m.proxied;
@@ -160,7 +179,7 @@ pub fn plan_zone(
             .into_iter()
             .flatten()
             .filter(|r| !deleting.contains(r.id.as_str()))
-            .filter(|r| parse_ownership(r.comment.as_deref()).flatten() != Some(d.hostname_id))
+            .filter(|r| parse_ownership(r.comment.as_deref(), prefix).flatten() != Some(d.hostname_id))
             .collect();
 
         if others.is_empty() {
@@ -220,6 +239,7 @@ pub fn plan_zone(
 #[cfg(test)]
 mod tests {
     use super::*;
+    const P: &str = "calagopus-gate:t:";
 
     fn rec(id: &str, name: &str, t: &str, content: &str, comment: Option<String>) -> DnsRecord {
         DnsRecord { id: id.into(), name: name.into(), rtype: t.into(), content: content.into(), proxied: false, ttl: 1, comment }
@@ -234,12 +254,12 @@ mod tests {
         let b = want(2, "b.example.com", false);
         let state = ZoneState {
             managed: vec![
-                rec("r-b", "b.example.com", "CNAME", "old.example.com", Some(ownership_comment(Uuid::from_u128(2)))),
-                rec("r-x", "x.example.com", "CNAME", "edge.example.com", Some(ownership_comment(Uuid::from_u128(9)))),
+                rec("r-b", "b.example.com", "CNAME", "old.example.com", Some(ownership_comment(P, Uuid::from_u128(2)))),
+                rec("r-x", "x.example.com", "CNAME", "edge.example.com", Some(ownership_comment(P, Uuid::from_u128(9)))),
             ],
             at_names: HashMap::new(),
         };
-        let ops = plan_zone(&[a, b], &state, &HashMap::new());
+        let ops = plan_zone(&[a, b], &state, &HashMap::new(), P);
         assert!(matches!(&ops[0], DnsOp::Delete { record_id, .. } if record_id == "r-x"));
         assert!(matches!(&ops[1], DnsOp::Update { record_id, .. } if record_id == "r-b"));
         assert!(matches!(&ops[2], DnsOp::Create { record, .. } if record.name == "a.example.com" && !record.proxied));
@@ -247,10 +267,10 @@ mod tests {
 
         // already correct → no ops
         let state = ZoneState {
-            managed: vec![rec("r-a", "a.example.com", "CNAME", "edge.example.com", Some(ownership_comment(Uuid::from_u128(1))))],
+            managed: vec![rec("r-a", "a.example.com", "CNAME", "edge.example.com", Some(ownership_comment(P, Uuid::from_u128(1))))],
             at_names: HashMap::new(),
         };
-        assert!(plan_zone(&[want(1, "a.example.com", false)], &state, &HashMap::new()).is_empty());
+        assert!(plan_zone(&[want(1, "a.example.com", false)], &state, &HashMap::new(), P).is_empty());
     }
 
     #[test]
@@ -261,10 +281,10 @@ mod tests {
         let mut addrs = HashMap::new();
         addrs.insert("edge.example.com".to_string(), vec!["198.51.100.1".parse().unwrap(), "198.51.100.2".parse().unwrap()]);
 
-        let ops = plan_zone(&[want(1, "a.example.com", false)], &state, &addrs);
+        let ops = plan_zone(&[want(1, "a.example.com", false)], &state, &addrs, P);
         assert!(matches!(&ops[0], DnsOp::Conflict { .. }));
 
-        let ops = plan_zone(&[want(1, "a.example.com", true)], &state, &addrs);
+        let ops = plan_zone(&[want(1, "a.example.com", true)], &state, &addrs, P);
         assert!(matches!(&ops[0], DnsOp::Convert { delete_ids, .. } if delete_ids == &vec!["u1".to_string()]));
     }
 
@@ -276,7 +296,7 @@ mod tests {
         let state = ZoneState { managed: vec![], at_names: at };
         let mut addrs = HashMap::new();
         addrs.insert("edge.example.com".to_string(), vec!["198.51.100.1".parse().unwrap()]);
-        let ops = plan_zone(&[want(1, "a.example.com", true), want(2, "b.example.com", true)], &state, &addrs);
+        let ops = plan_zone(&[want(1, "a.example.com", true), want(2, "b.example.com", true)], &state, &addrs, P);
         assert!(ops.iter().any(|o| matches!(o, DnsOp::Adopt { record_id, .. } if record_id == "c1")));
         assert!(ops.iter().any(|o| matches!(o, DnsOp::Conflict { name, .. } if name == "b.example.com")));
     }
@@ -284,11 +304,27 @@ mod tests {
     #[test]
     fn rename_deletes_old_and_creates_new() {
         let state = ZoneState {
-            managed: vec![rec("r1", "old.example.com", "CNAME", "edge.example.com", Some(ownership_comment(Uuid::from_u128(1))))],
+            managed: vec![rec("r1", "old.example.com", "CNAME", "edge.example.com", Some(ownership_comment(P, Uuid::from_u128(1))))],
             at_names: HashMap::new(),
         };
-        let ops = plan_zone(&[want(1, "new.example.com", false)], &state, &HashMap::new());
+        let ops = plan_zone(&[want(1, "new.example.com", false)], &state, &HashMap::new(), P);
         assert!(matches!(&ops[0], DnsOp::Delete { record_id, .. } if record_id == "r1"));
         assert!(matches!(&ops[1], DnsOp::Create { record, .. } if record.name == "new.example.com"));
+    }
+
+    #[test]
+    fn other_installation_records_are_foreign() {
+        let other = "calagopus-gate:staging:";
+        let foreign = rec("s1", "a.example.com", "CNAME", "edge.example.com", Some(ownership_comment(other, Uuid::from_u128(7))));
+        // listed among "managed" by mistake: still never deleted
+        let state = ZoneState { managed: vec![foreign.clone()], at_names: HashMap::new() };
+        assert!(plan_zone(&[], &state, &HashMap::new(), P).is_empty());
+        // at a desired name: a conflict, not an adoption
+        let mut at = HashMap::new();
+        at.insert("a.example.com".to_string(), vec![foreign]);
+        let state = ZoneState { managed: vec![], at_names: at };
+        let ops = plan_zone(&[want(1, "a.example.com", false)], &state, &HashMap::new(), P);
+        assert!(matches!(&ops[0], DnsOp::Conflict { .. }));
+        assert!(valid_instance("prod-1") && !valid_instance("Prod") && !valid_instance("a:b") && !valid_instance(""));
     }
 }

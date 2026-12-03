@@ -382,3 +382,9 @@ pub async fn topology(db: &PgPool) -> Result<Loaded, anyhow::Error> {
     }
     Ok(Loaded { topo, memory, gateways: gws })
 }
+
+/// This installation's id, used to tag the DNS records it owns.
+pub async fn instance_id(db: &PgPool) -> Result<String, sqlx::Error> {
+    let r: (String,) = sqlx::query_as("SELECT instance_id FROM gate_meta").fetch_one(db).await?;
+    Ok(r.0)
+}

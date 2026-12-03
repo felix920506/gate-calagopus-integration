@@ -79,7 +79,7 @@ impl Extension for ExtensionStruct {
         // Anything that can change a route: suspension, allocations, installs.
         Server::register_after_update_handler(ListenerPriority::Normal, |_server, _state, _tx| {
             Box::pin(async move {
-                reconciler::kick();
+                reconciler::kick_after_commit();
                 Ok(())
             })
         });

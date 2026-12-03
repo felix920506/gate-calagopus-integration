@@ -163,8 +163,52 @@ imp=$(body POST $A/import/scan)
 check "scan classifies the live routes" "$(echo "$imp" | jq -r '.plan.hostnames|length')" "4"
 check "nothing blocked" "$(echo "$imp" | jq -r .committable)" "true"
 
+echo "== safety: installation tags, secrets, invalid hostnames"
+INST=$(body GET $A/settings | jqr .instance_id)
+check "installation id is set" "${#INST}" "8"
+check "records carry the installation id" "$(./lab.sh dns)" "\"comment\":\"calagopus-gate:$INST:"
+./lab.sh seed-dns '{"zone_id":"zone-example","name":"staging.play.example.com","type":"CNAME","content":"edge-eu.play.example.com","comment":"calagopus-gate:staging:00000000-0000-4000-8000-0000000000ff"}'
+./lab.sh seed-dns '{"zone_id":"zone-example","name":"taken.play.example.com","type":"CNAME","content":"edge-eu.play.example.com","comment":"calagopus-gate:staging:00000000-0000-4000-8000-0000000000fe"}'
+api PUT $A/servers/$CREA/limit '{"limit":3}' >/dev/null
+TAKEN=$(body POST $A/hostnames "{\"server\":\"$CREA\",\"hostname\":\"taken.play.example.com\"}" | jqr .uuid)
+body POST $A/sync >/dev/null
+dns=$(./lab.sh dns)
+check "another installation's record is left alone" "$dns" '"name":"staging.play.example.com"'
+check "...one at an assigned name is reported as a conflict" "$(body GET "$A/hostnames?server=$CREA" | jq -r '.[]|select(.hostname=="taken.play.example.com").dns_state')" "conflict"
+check "...and not taken over" "$dns" 'calagopus-gate:staging:00000000-0000-4000-8000-0000000000fe'
+api DELETE $A/hostnames/$TAKEN >/dev/null
+check "an edge target's own name cannot be assigned" "$(api POST $A/hostnames "{\"server\":\"$CREA\",\"hostname\":\"edge-eu.play.example.com\"}")" "edge target name"
+check "names under an edge target can" "$(api POST $A/hostnames "{\"server\":\"$CREA\",\"hostname\":\"mc.edge-eu.play.example.com\"}")" "HTTP 200"
+check "a gateway's URL cannot change without its token" "$(api PATCH $A/gateways/$IN1 '{"api_url":"http://203.0.113.1:8443"}')" "re-enter the API token"
+gen=$(body GET $A/settings | jq -c .general)
+put_general() { api PUT $A/settings "{\"general\":$1}"; }
+check "the Cloudflare API base cannot change without the token" "$(put_general "$(echo "$gen" | jq -c '.cloudflare_api_base="http://203.0.113.1/client/v4"')")" "re-enter the Cloudflare API token"
+put_general "$(echo "$gen" | jq -c '.render.reserved_names += ["creative.play.example.com"]')" >/dev/null
+s=$(body POST $A/sync)
+check "a hostname made invalid by a settings change keeps its route" "$(echo "$s" | jq -c '.gateways["gw-in-1"].kept_invalid')" "creative.play.example.com"
+check "...still routes" "$(ping 10.10.0.11:25565 --host creative.play.example.com --login)" "fra-creative"
+check "...and keeps its DNS record" "$(./lab.sh dns)" '"name":"creative.play.example.com"'
+put_general "$gen" >/dev/null
+
 echo "== permissions"
 check "status needs an admin session" "$(curl -sS -o /dev/null -w '%{http_code}' $PANEL$A/status)" "401"
+
+echo "== removal limit"
+put_general "$(echo "$gen" | jq -c '.removal_limit=1')" >/dev/null
+for n in creative.play.example.com 0a050000.play.example.com; do
+  api DELETE $A/hostnames/$(body GET "$A/hostnames?search=$n" | jq -r '.[0].uuid') >/dev/null
+done
+s=$(body POST $A/sync)
+check "removing 2 routes at once is held back" "$(echo "$s" | jq -c .held)" "gw-in-1: 2 hostname routes"
+check "...DNS deletions too" "$(echo "$s" | jq -c .held)" "record deletions"
+check "...the routes keep working meanwhile" "$(ping 10.10.0.11:25565 --host creative.play.example.com --login)" "fra-creative"
+check "...the records stay" "$(./lab.sh dns)" '"name":"creative.play.example.com"'
+check "...and the gateway says why" "$(body GET $A/status | jq -r '.gateways[]|select(.name=="gw-in-1").last_error')" "held back"
+s=$(body POST $A/sync '{"allow_removals":true}')
+check "a confirmed sync carries them out" "$(echo "$s" | jq -c .held)" "[]"
+check_not "...records deleted" "$(./lab.sh dns)" '"name":"creative.play.example.com"'
+check "...route removed" "$(ping 10.10.0.11:25565 --host creative.play.example.com)" "Unknown server address"
+put_general "$gen" >/dev/null
 
 echo
 echo "passed: $PASS  failed: $FAIL"

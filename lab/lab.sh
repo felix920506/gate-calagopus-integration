@@ -7,6 +7,7 @@
 #   ./lab.sh gatectl ARGS...  run gatectl in the lab
 #   ./lab.sh ping ARGS...     run mcping from the player container
 #   ./lab.sh dns              dump cf-mock records
+#   ./lab.sh seed-dns JSON    add a record to cf-mock (zone_id, name, type, content, comment)
 #   ./lab.sh e2e              run the end-to-end scenario (see e2e.sh)
 #   ./lab.sh ext              package the extension and install it in the panel
 #                             (the heavy image compiles it on restart)
@@ -17,6 +18,8 @@ cd "$LAB"
 
 compose() { docker compose -f "$LAB/compose.yml" "$@"; }
 panel() { docker compose -f "$LAB/panel/compose.yml" "$@"; }
+# add a record to cf-mock directly (as an operator or another tool would)
+seed() { compose exec -T gatectl bash -c "exec 3<>/dev/tcp/10.50.0.5/8787 && printf 'POST /_mock/records HTTP/1.0\r\nContent-Type: application/json\r\nContent-Length: %s\r\n\r\n%s' \"\${#1}\" \"\$1\" >&3 && cat <&3 >/dev/null" _ "$1"; }
 
 cmd="${1:-}"; shift || true
 case "$cmd" in
@@ -43,7 +46,6 @@ case "$cmd" in
     for i in 1 2; do
       until compose exec -T player true 2>/dev/null; do sleep 1; done
     done
-    seed() { compose exec -T gatectl bash -c "exec 3<>/dev/tcp/10.50.0.5/8787 && printf 'POST /_mock/records HTTP/1.0\r\nContent-Type: application/json\r\nContent-Length: %s\r\n\r\n%s' \"\${#1}\" \"\$1\" >&3 && cat <&3 >/dev/null" _ "$1"; }
     until compose exec -T gatectl bash -c 'exec 3<>/dev/tcp/10.50.0.5/8787' 2>/dev/null; do sleep 1; done
     seed '{"zone_id":"zone-example","name":"edge-eu.play.example.com","type":"A","content":"10.10.0.11","comment":"operator"}'
     seed '{"zone_id":"zone-example","name":"edge-eu.play.example.com","type":"A","content":"10.10.0.12","comment":"operator"}'
@@ -63,6 +65,9 @@ case "$cmd" in
   ping)
     compose exec -T player /opt/bin/mcping "$@"
     ;;
+  seed-dns)
+    seed "$1"
+    ;;
   dns)
     compose exec -T gatectl bash -c 'exec 3<>/dev/tcp/10.50.0.5/8787 && printf "GET /_mock/records HTTP/1.0\r\n\r\n" >&3 && sed "1,/^\r$/d" <&3'
     echo
@@ -78,12 +83,17 @@ case "$cmd" in
     panel up -d
     panel restart web
     echo "waiting for the panel to compile the extension and restart onto it (a few minutes)..."
-    until docker logs --since "$since" gcp-panel-web-1 2>&1 | grep -q "applied extension migrations\|found extension migrations"; do
-      if docker logs --since "$since" gcp-panel-web-1 2>&1 | grep -qiE "build failed|failed to start"; then
-        docker logs --since "$since" gcp-panel-web-1 2>&1 | tail -40; exit 1
-      fi
-      sleep 5
-    done
+    # The supervisor logs its decision first: a cached binary, or
+    # "FallbackAndBuild" (serve the old binary, build, then restart onto it).
+    logs() { docker logs --since "$since" gcp-panel-web-1 2>&1; }
+    fail_if_broken() {
+      if logs | grep -qiE "build failed|failed to start"; then logs | tail -40; exit 1; fi
+    }
+    until logs | grep -q "cache key"; do fail_if_broken; sleep 2; done
+    if logs | grep "cache key" | tail -1 | grep -q FallbackAndBuild; then
+      until logs | grep -q "restarting the panel onto"; do fail_if_broken; sleep 5; done
+    fi
+    until logs | sed -n '/restarting the panel onto\|cache key/,$p' | grep -q "database migrations complete"; do fail_if_broken; sleep 2; done
     until curl -fs -o /dev/null http://127.0.0.1:18000/api/settings; do sleep 2; done
     docker network connect --ip 10.50.0.3 gcp-lab_mgmt gcp-panel-web-1 2>/dev/null || true
     echo "extension installed"

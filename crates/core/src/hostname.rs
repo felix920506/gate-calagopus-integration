@@ -47,6 +47,9 @@ pub fn normalize_hostname(input: &str, reserved: &[String]) -> Result<String, Ho
             return Err(HostnameError::BadLabel(l.to_string()));
         }
     }
+    if labels.last().is_some_and(|l| l.bytes().all(|b| b.is_ascii_digit())) {
+        return Err(HostnameError::NotQualified); // an IP address, or no real TLD
+    }
     for r in reserved {
         let r = r.trim_end_matches('.').to_ascii_lowercase();
         if h == r || h.ends_with(&format!(".{r}")) {
@@ -101,6 +104,7 @@ mod tests {
         assert_eq!(normalize_hostname("*.example.com", &reserved), Err(HostnameError::IllegalCharacters));
         assert_eq!(normalize_hostname("a.example.com:25565", &reserved), Err(HostnameError::IllegalCharacters));
         assert_eq!(normalize_hostname("localhost", &reserved), Err(HostnameError::NotQualified));
+        assert_eq!(normalize_hostname("10.0.0.1", &reserved), Err(HostnameError::NotQualified));
         assert!(matches!(normalize_hostname("-a.example.com", &reserved), Err(HostnameError::BadLabel(_))));
         assert!(matches!(normalize_hostname("edge.play.example.com", &reserved), Err(HostnameError::Reserved(_))));
         assert!(matches!(normalize_hostname("x.edge.play.example.com", &reserved), Err(HostnameError::Reserved(_))));

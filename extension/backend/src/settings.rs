@@ -19,6 +19,9 @@ pub struct GeneralSettings {
     pub sync_interval_secs: u64,
     /// Ask Gate to write applied routes back to its config file.
     pub persist: bool,
+    /// Most hostnames a gateway, or DNS records a zone, may lose in one
+    /// background pass; larger removals wait for an admin's confirmation.
+    pub removal_limit: usize,
     /// `unconfigured` until an admin chooses "start from scratch" or commits an import.
     pub setup_state: String,
     /// MOTDs, ping cache TTLs and reserved names used when rendering routes.
@@ -32,6 +35,7 @@ impl Default for GeneralSettings {
             hostname_grace_minutes: 15,
             sync_interval_secs: 30,
             persist: true,
+            removal_limit: 10,
             setup_state: "unconfigured".into(),
             render: RenderSettings::default(),
         }

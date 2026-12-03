@@ -25,16 +25,30 @@ impl State {
 }
 
 pub fn gate_clients(cfg: &Config) -> BTreeMap<String, GateClient> {
-    cfg.gateways
-        .iter()
-        .map(|g| {
-            let token = g.token_env.as_ref().and_then(|e| std::env::var(e).ok());
-            (g.name.clone(), GateClient::new(&g.api_url, token))
-        })
-        .collect()
+    let mut out = BTreeMap::new();
+    for g in &cfg.gateways {
+        let token = g.token_env.as_ref().and_then(|e| std::env::var(e).ok());
+        match GateClient::new(&g.api_url, token) {
+            Ok(c) => {
+                out.insert(g.name.clone(), c);
+            }
+            Err(e) => eprintln!("warning: {}: cannot create API client: {e}", g.name),
+        }
+    }
+    out
 }
 
 pub fn cloudflare(cfg: &Config) -> Option<CloudflareClient> {
     let c = cfg.cloudflare.as_ref()?;
-    Some(CloudflareClient::new(&c.api_base, std::env::var(&c.token_env).unwrap_or_default()))
+    match CloudflareClient::new(&c.api_base, std::env::var(&c.token_env).unwrap_or_default()) {
+        Ok(cf) => Some(cf),
+        Err(e) => {
+            eprintln!("warning: cannot create Cloudflare client: {e}");
+            None
+        }
+    }
+}
+
+pub fn instance(cfg: &Config) -> &str {
+    cfg.cloudflare.as_ref().map(|c| c.instance.as_str()).unwrap_or("gatectl")
 }
