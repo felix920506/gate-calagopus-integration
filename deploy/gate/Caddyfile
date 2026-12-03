@@ -1,0 +1,12 @@
+# TLS + bearer token + source-IP allowlist in front of Gate's API, which has
+# no authentication of its own and listens on 127.0.0.1:8080 only.
+{$API_HOSTNAME}:8443 {
+	@allowed {
+		remote_ip {$PANEL_IPS}
+		header Authorization "Bearer {$GATE_API_TOKEN}"
+	}
+	handle @allowed {
+		reverse_proxy 127.0.0.1:8080
+	}
+	respond "unauthorized" 401
+}

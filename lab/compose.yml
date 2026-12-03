@@ -10,7 +10,7 @@
 name: gcp-lab
 
 x-gate: &gate
-  image: ghcr.io/minekube/gate:latest
+  image: ghcr.io/minekube/gate:v0.83.4  # pinned, same as deploy/gate
   command: ["--config", "/etc/gate/config.yml"]
   restart: unless-stopped
 

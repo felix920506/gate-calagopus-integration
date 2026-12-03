@@ -1,0 +1,17 @@
+# Ingress gateway (inbound mode "direct"): players connect here; DNS edge
+# records (A/AAAA, managed by you) point at this host.
+# The panel replaces config.lite.routes and nothing else.
+config:
+  bind: 0.0.0.0:25565
+  lite:
+    enabled: true
+    routes:
+      # Bootstrap catch-all; the panel renders its own once the gateway is managed.
+      - host: '*'
+        backend: 127.0.0.1:1
+        fallback:
+          motd: "§cUnknown server address"
+          version: { name: Unknown, protocol: -1 }
+api:
+  enabled: true
+  bind: 127.0.0.1:8080

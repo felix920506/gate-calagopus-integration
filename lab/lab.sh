@@ -85,15 +85,22 @@ case "$cmd" in
     echo "waiting for the panel to compile the extension and restart onto it (a few minutes)..."
     # The supervisor logs its decision first: a cached binary, or
     # "FallbackAndBuild" (serve the old binary, build, then restart onto it).
-    logs() { docker logs --since "$since" gcp-panel-web-1 2>&1; }
+    # (logs are captured first: with pipefail, `docker logs | grep -q` fails
+    # whenever grep exits before docker logs has written everything)
+    logs() { local l; l=$(docker logs --since "$since" gcp-panel-web-1 2>&1); printf '%s\n' "$l"; }
+    has() { local l; l=$(logs); [[ "$l" == *"$1"* ]]; }
     fail_if_broken() {
-      if logs | grep -qiE "build failed|failed to start"; then logs | tail -40; exit 1; fi
+      local l; l=$(logs)
+      if grep -qiE "build failed|failed to start" <<<"$l"; then tail -40 <<<"$l"; exit 1; fi
     }
-    until logs | grep -q "cache key"; do fail_if_broken; sleep 2; done
-    if logs | grep "cache key" | tail -1 | grep -q FallbackAndBuild; then
-      until logs | grep -q "restarting the panel onto"; do fail_if_broken; sleep 5; done
+    until has "cache key"; do fail_if_broken; sleep 2; done
+    decision=$(logs | grep "cache key" | tail -1)
+    if [[ "$decision" == *FallbackAndBuild* ]]; then
+      until has "restarting the panel onto"; do fail_if_broken; sleep 5; done
+      until logs | sed -n '/restarting the panel onto/,$p' | grep "database migrations complete" >/dev/null; do fail_if_broken; sleep 2; done
+    else
+      until has "database migrations complete"; do fail_if_broken; sleep 2; done
     fi
-    until logs | sed -n '/restarting the panel onto\|cache key/,$p' | grep -q "database migrations complete"; do fail_if_broken; sleep 2; done
     until curl -fs -o /dev/null http://127.0.0.1:18000/api/settings; do sleep 2; done
     docker network connect --ip 10.50.0.3 gcp-lab_mgmt gcp-panel-web-1 2>/dev/null || true
     echo "extension installed"

@@ -122,7 +122,7 @@ function Overview({ goTo }: { goTo: (tab: string) => void }) {
               <Table.Tr key={g.uuid}>
                 <Table.Td>{g.name}</Table.Td>
                 <Table.Td>
-                  <Badge color={g.mode === 'managed' ? 'green' : 'gray'}>{g.mode}</Badge>
+                  <Badge miw='max-content' color={g.mode === 'managed' ? 'green' : 'gray'}>{g.mode}</Badge>
                 </Table.Td>
                 <Table.Td>{g.detected?.inbound_mode ?? 'not probed'}</Table.Td>
                 <Table.Td>{g.detected?.gate_version ?? '-'}</Table.Td>
@@ -370,10 +370,10 @@ function Hostnames() {
                   />
                 </Table.Td>
                 <Table.Td>
-                  <Badge color={h.live ? 'green' : 'yellow'}>{h.live ? 'live' : 'not live'}</Badge>
+                  <Badge miw='max-content' color={h.live ? 'green' : 'yellow'}>{h.live ? 'live' : 'not live'}</Badge>
                 </Table.Td>
                 <Table.Td>
-                  <Badge color={stateColor[h.dns_state] ?? 'gray'}>{h.dns_state}</Badge>
+                  <Badge miw='max-content' color={stateColor[h.dns_state] ?? 'gray'}>{h.dns_state}</Badge>
                   {h.dns_error && (
                     <Text size='xs' c='dimmed'>
                       {h.dns_error}
@@ -638,7 +638,7 @@ function Gateways() {
                 </Table.Td>
                 <Table.Td>{g.reach_mode}</Table.Td>
                 <Table.Td>
-                  <Badge color={g.mode === 'managed' ? 'green' : 'gray'}>{g.mode}</Badge>
+                  <Badge miw='max-content' color={g.mode === 'managed' ? 'green' : 'gray'}>{g.mode}</Badge>
                 </Table.Td>
                 <Table.Td>
                   <Group gap={4}>
@@ -680,7 +680,19 @@ function Gateways() {
                             : `Stop managing ${g.name}? Its routes are left as they are.`;
                         if (window.confirm(msg))
                           action.run(async () => {
-                            await api.post(`/gateways/${g.uuid}/mode`, { mode });
+                            try {
+                              await api.post(`/gateways/${g.uuid}/mode`, { mode });
+                            } catch (e) {
+                              // 409: routes the panel does not know about would be dropped
+                              const dropped: string[] | undefined = (e as Json)?.response?.data?.dropped;
+                              if (!dropped) throw e;
+                              const ok = window.confirm(
+                                `${g.name} has routes the panel does not know about. Managing it removes them:\n\n` +
+                                  `${dropped.join('\n')}\n\nUse the Import tab to keep them. Remove them anyway?`,
+                              );
+                              if (!ok) return;
+                              await api.post(`/gateways/${g.uuid}/mode`, { mode, confirm_dropped: true });
+                            }
                             gateways.reload();
                           });
                       }}
@@ -1214,7 +1226,7 @@ function Settings() {
       <Section title='Cloudflare'>
         <PasswordInput
           label='API token'
-          description='Needs Zone.DNS edit permission on the zones you configure.'
+          description='Needs Zone → DNS: Edit and Zone → Zone: Read on the zones you configure.'
           placeholder={loaded.data?.has_cloudflare_api_token ? 'set (leave empty to keep)' : 'not set'}
           value={token}
           onChange={(e) => setToken(e.currentTarget.value)}

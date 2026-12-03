@@ -1,0 +1,23 @@
+# Inner gateway (inbound mode "proxy"): only other gateways connect here, with
+# a PROXY protocol header carrying the player's address. Gate takes either
+# all-PROXY or all-direct connections on a port, never both (D12), and the
+# panel refuses links into direct gateways (D14).
+config:
+  bind: 0.0.0.0:25565
+  proxyProtocol: true
+  # The egress IPs of every gateway that links to this one. The panel checks
+  # this list against the egress IPs registered for those gateways.
+  proxyProtocolTrustedProxies:
+    - 198.51.100.1/32
+    - 198.51.100.2/32
+  lite:
+    enabled: true
+    routes:
+      - host: '*'
+        backend: 127.0.0.1:1
+        fallback:
+          motd: "§cUnknown server address"
+          version: { name: Unknown, protocol: -1 }
+api:
+  enabled: true
+  bind: 127.0.0.1:8080

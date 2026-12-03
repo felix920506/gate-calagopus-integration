@@ -532,8 +532,28 @@ The extension (`extension/`, see `PROTOTYPE.md`) is installed through the panel'
 |---|---|---|
 | F11 | An extension compiles inside the panel's Cargo workspace, so its dependencies' features unify with the panel's. `uuid/v5` (used only to derive ids for gatectl's YAML hostnames) made Cargo rebuild `uuid` and everything above it: `shared`, `mongodb`, the AWS SDK. That turns a 2-minute install into a long rebuild. | v5 moved out of the shared crates into gatectl. Extensions should add no features to crates the panel already uses; `cargo tree -e features -i <crate>` inside the heavy image shows who enables what. `ipnet/serde` was already enabled by the panel. |
 | F12 | sqlx 0.9 rejects non-literal SQL at compile time (`SqlSafeStr`). | Shared query fragments are a `macro_rules!` literal joined with `concat!`. |
-| F13 | reqwest 0.13 loads the platform CA store when a client is built, and `build()` fails without one. Slim images have none. `GateClient::new` panics on that failure, and a panic in a panel background task stops it until restart. | The lab mounts the host CA store into its tool containers; the heavy image has certificates. Making the client constructors fallible is a follow-up. |
+| F13 | reqwest 0.13 loads the platform CA store when a client is built, and `build()` fails without one. Slim images have none. `GateClient::new` panics on that failure, and a panic in a panel background task stops it until restart. | The lab mounts the host CA store into its tool containers; the heavy image has certificates. The constructors are now fallible (§17); a gateway without a client shows as unreachable. |
 | F14 | The panel caches settings for 60 s and writes the whole cached set back on the next save. Settings rows changed directly in the DB can be overwritten. | The lab seed deletes the extension's settings rows and `ext-e2e.sh` restarts the panel afterwards. |
 | F15 | The panel's client-server middleware answers 409 for suspended or installing servers. | The users' Hostnames page is unavailable while a server is suspended, which matches the rest of the server pages. |
 | F16 | The heavy supervisor keeps serving the stock binary while it compiles, then restarts onto the new one and applies extension migrations. | No downtime during install beyond the restart itself. |
 | F17 | An import may give a server more hostnames than its limit (F9). | `import/commit` raises `gate_hostname_limit` to the imported count. |
+
+## 17. Hardening for a trial deployment (2026-12-03)
+
+An independent review of the extension and the sync pass, plus a browser run of every page, led to these changes. The runbook is [`deploy/README.md`](../deploy/README.md), and the gateway host templates are in `deploy/gate/`.
+
+| # | Finding | Change |
+|---|---|---|
+| F18 | The DNS ownership tag (`calagopus-gate:<id>`) was shared by every installation. A staging panel pointed at the production zone would delete production's records as orphans. | Tags are `calagopus-gate:<instance>:<id>`, with the instance id in `gate_meta` (random, created by migration). Another instance's records are foreign: never modified, and a conflict at an assigned name. |
+| F19 | A hostname that became Invalid (for example an edge target created at a name above it, or a newly reserved name) was dropped from routes and its record deleted as an orphan, silently. | Edge target names are reserved exactly, not their subtree. Invalid hostnames keep their live routes (`kept_invalid`) and their records until fixed or deleted. |
+| F20 | Nothing bounded how much one pass could remove. | Removal limit (default 10): more hostname removals from one gateway, or record deletions in one zone, are held until an admin confirms (`allow_removals`). |
+| F21 | Switching a gateway to managed dropped its unknown routes without asking (contrary to §10.2). | The switch probes the gateway, and answers 409 listing the routes it would drop unless `confirm_dropped` is set. An unreachable gateway cannot be switched. |
+| F22 | Admins with infrastructure rights could change a gateway's API URL or the Cloudflare API base and have the stored token sent there. | Changing either requires entering the token again. |
+| F23 | The limit check ran outside the insert's transaction, generation could race an admin's assignment, and links were written before validation. | `SELECT … FOR UPDATE` on the server row; generation inserts only while the pending row still exists; links are validated in memory first. |
+| F24 | `dns_phase` looked up every live hostname by name on every pass, which hits Cloudflare's rate limit around a few hundred hostnames at a 30 s interval. | A lookup by name happens only for live hostnames without a record of their own. A failed lookup plans nothing for that name. |
+| F25 | Gateways were probed one after another (a 10 s timeout each when down), and passes from two panel processes could overlap. | Probes run concurrently; a pass holds a transaction-scoped advisory lock. |
+| F26 | Import kept servers in the pending queue, and generation ran before setup was finished. | Imported servers leave the queue; generation waits for `setup_state = done`. |
+| F27 | The frontend can add a route to the admin server page (`pages.admin.servers.view.subNavigation`), but there is no slot for a field in the create-server form that would reach the create hook. | Hostnames are assigned on the new **Hostnames** tab of the admin server page; a new server waits in the queue meanwhile. |
+
+Tests: core 26 unit tests; `lab/ext-e2e.sh` 82 checks; `lab/e2e.sh` 32; `lab/ui-smoke.sh` drives every page in Chromium, including an assignment through the server tab.
+

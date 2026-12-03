@@ -1,0 +1,28 @@
+# One gateway host: Gate (Lite mode) plus Caddy in front of Gate's API.
+# Copy this directory to the host, pick ingress.yml or inner.yml as
+# gate/config.yml, fill in .env (see env.example), then `docker compose up -d`.
+services:
+  gate:
+    # Pinned: the panel integration was tested against this release.
+    image: ghcr.io/minekube/gate:v0.83.4
+    network_mode: host
+    command: ["--config", "/etc/gate/config.yml"]
+    # Writable: the panel's applies are persisted here (the file is rewritten
+    # in expanded form; keep your template elsewhere). Auto-reload stays on.
+    volumes: ["./gate:/etc/gate"]
+    restart: unless-stopped
+    stop_grace_period: 30s
+
+  caddy:
+    image: caddy:2.10.2-alpine
+    network_mode: host
+    env_file: .env
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    restart: unless-stopped
+
+volumes:
+  caddy-data:
+  caddy-config:

@@ -63,7 +63,22 @@ pub fn validate(topo: &Topology) -> Vec<Issue> {
         match &g.detected {
             None => out.push(Issue::error(&g.name, "not probed yet: inbound mode unknown")),
             Some(d) if !d.lite_enabled => out.push(Issue::error(&g.name, "Gate is not running in Lite mode")),
-            _ => {}
+            Some(d) => {
+                if let Some(v) = d.gate_version.as_deref().and_then(parse_version) {
+                    if v < TESTED_GATE_VERSION {
+                        out.push(Issue::warn(
+                            &g.name,
+                            format!(
+                                "Gate {} is older than v{}.{}.{}, the version this integration was tested with",
+                                d.gate_version.as_deref().unwrap_or_default(),
+                                TESTED_GATE_VERSION.0,
+                                TESTED_GATE_VERSION.1,
+                                TESTED_GATE_VERSION.2
+                            ),
+                        ));
+                    }
+                }
+            }
         }
     }
 
@@ -318,5 +333,29 @@ impl<'a> Paths<'a> {
         for h in hops {
             self.carriers_from(&h, node, out);
         }
+    }
+}
+
+/// Oldest Gate release the integration was tested against (API semantics:
+/// ApplyConfig merge patches, hop pings, PROXY-mode behaviour).
+pub const TESTED_GATE_VERSION: (u32, u32, u32) = (0, 83, 4);
+
+/// `v0.83.4`, `0.83.4-rc1` → (0, 83, 4). Unparseable versions (dev builds) are not judged.
+pub fn parse_version(v: &str) -> Option<(u32, u32, u32)> {
+    let v = v.trim().trim_start_matches('v');
+    let core = v.split(['-', '+']).next()?;
+    let mut it = core.split('.').map(|p| p.parse::<u32>().ok());
+    Some((it.next()??, it.next()??, it.next().flatten().unwrap_or(0)))
+}
+
+#[cfg(test)]
+mod version_tests {
+    use super::*;
+    #[test]
+    fn versions() {
+        assert_eq!(parse_version("v0.83.4"), Some((0, 83, 4)));
+        assert_eq!(parse_version("0.90.0-rc1"), Some((0, 90, 0)));
+        assert_eq!(parse_version("dev"), None);
+        assert!(parse_version("v0.82.9").unwrap() < TESTED_GATE_VERSION);
     }
 }

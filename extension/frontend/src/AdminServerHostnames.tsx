@@ -84,10 +84,10 @@ export default function AdminServerHostnames({ server }: { server: { uuid: strin
                     </Text>
                   </Table.Td>
                   <Table.Td>
-                    <Badge color={h.live ? 'green' : 'yellow'}>{h.live ? 'live' : 'not live'}</Badge>
+                    <Badge miw='max-content' color={h.live ? 'green' : 'yellow'}>{h.live ? 'live' : 'not live'}</Badge>
                   </Table.Td>
                   <Table.Td>
-                    <Badge color={stateColor[h.dns_state] ?? 'gray'}>{h.dns_state}</Badge>
+                    <Badge miw='max-content' color={stateColor[h.dns_state] ?? 'gray'}>{h.dns_state}</Badge>
                     {h.dns_error && (
                       <Text size='xs' c='dimmed'>
                         {h.dns_error}

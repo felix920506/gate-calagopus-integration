@@ -118,7 +118,18 @@ diff=$(body GET $A/gateways/$IN1/diff)
 check "diff shows the routes gw-in-1 would get" "$diff" '"survival.play.example.com"'
 
 echo "== manage"
-for g in $IN1 $IN2 $IN3 $FA $FB; do api POST $A/gateways/$g/mode '{"mode":"managed"}' >/dev/null; done
+# a route the panel does not know about, as on a hand-configured gateway
+gate_rpc() { docker run --rm --network gcp-lab_mgmt curlimages/curl:8.11.1 -sS -X POST "$1/minekube.gate.v1.GateService/$2" \
+  -H 'Content-Type: application/json' -H 'Connect-Protocol-Version: 1' --data "$3"; }
+ver=$(gate_rpc http://10.50.0.13:8080 GetConfig '{}' | jq -r .version)
+patch='{"config":{"lite":{"routes":[{"host":"legacy.play.example.com","backend":"10.40.0.101:25565"},{"host":"*","backend":"127.0.0.1:1"}]}}}'
+gate_rpc http://10.50.0.13:8080 ApplyConfig "$(jq -nc --arg p "$patch" --arg v "$ver" '{mergePatch:$p,ifMatch:$v,persist:false}')" >/dev/null
+r=$(api POST $A/gateways/$IN3/mode '{"mode":"managed"}')
+check "managing a gateway that would lose unknown routes needs confirmation" "$r" "HTTP 409"
+check "...naming them" "$r" "legacy.play.example.com"
+check "...and nothing changed" "$(body GET $A/gateways | jq -r '.[]|select(.name=="gw-in-3").mode')" "observe"
+check "confirmed switch accepted" "$(api POST $A/gateways/$IN3/mode '{"mode":"managed","confirm_dropped":true}')" "HTTP 200"
+for g in $IN1 $IN2 $FA $FB; do api POST $A/gateways/$g/mode '{"mode":"managed"}' >/dev/null; done
 s=$(body POST $A/sync)
 check "inner gateways applied" "$(echo "$s" | jq -r '.gateways["gw-fra-a"].action')" "applied"
 check "ingress gateways applied" "$(echo "$s" | jq -r '.gateways["gw-in-1"].action')" "applied"

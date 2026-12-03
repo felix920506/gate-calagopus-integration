@@ -386,43 +386,55 @@ async fn probe_gateway(state: GetState, permissions: GetPermissionManager, Path(
 }
 
 /// Live routes next to what this gateway would get on the next pass.
-async fn diff_gateway(state: GetState, permissions: GetPermissionManager, Path(id): Path<Uuid>) -> ApiResponseResult {
-    permissions.has_admin_permission(READ)?;
+/// What the next pass would do to one gateway, as if it were managed.
+struct GatewayDiff {
+    name: String,
+    report: gate_sync::SyncReport,
+    live: Option<Result<Vec<LiteRoute>, String>>,
+    desired: Vec<LiteRoute>,
+}
+
+async fn gateway_diff(state: &State, id: Uuid) -> Result<GatewayDiff, anyhow::Error> {
     let db = state.database.read();
     let name: (String,) = sqlx::query_as("SELECT name FROM gate_gateways WHERE uuid = $1")
         .bind(id)
         .fetch_optional(db)
         .await?
-        .ok_or_else(|| bad("gateway not found"))?;
-    let (token, general) = settings::load(&state).await?;
+        .ok_or_else(|| hostnames::bad("gateway not found"))?;
+    let (_, general) = settings::load(state).await?;
     let panel = db::panel_snapshot(db).await?;
     let mut loaded = db::topology(db).await?;
-    let clients = reconciler::gate_clients(&state, &loaded.gateways).await;
-    let cf = reconciler::cloudflare(&token, &general);
+    let clients = reconciler::gate_clients(state, &loaded.gateways).await;
     let input = gate_sync::SyncInput {
         panel: &panel,
         settings: &general.render,
         clients: &clients,
-        cloudflare: cf.as_ref(),
+        cloudflare: None, // routes only
         persist: general.persist,
         dry_run: true,
         instance: &db::instance_id(db).await?,
         removal_limit: Some(general.removal_limit),
     };
     let (report, live) = gate_sync::sync(&mut loaded.topo, &mut loaded.memory, input).await;
-    let outcome = report.gateways.get(&name.0);
-    let live_routes = match live.get(&name.0) {
-        Some(Ok(l)) => json!(l.routes),
+    let desired = report.gateways.get(&name.0).map(|o| o.desired.clone()).unwrap_or_default();
+    let live = live.get(&name.0).map(|r| r.as_ref().map(|l| l.routes.clone()).map_err(|e| e.clone()));
+    Ok(GatewayDiff { name: name.0, report, live, desired })
+}
+
+async fn diff_gateway(state: GetState, permissions: GetPermissionManager, Path(id): Path<Uuid>) -> ApiResponseResult {
+    permissions.has_admin_permission(READ)?;
+    let d = gateway_diff(&state, id).await?;
+    let live_routes = match &d.live {
+        Some(Ok(r)) => json!(r),
         Some(Err(e)) => json!({ "error": e }),
         None => json!(null),
     };
-    let desired: Vec<LiteRoute> = outcome.map(|o| o.desired.clone()).unwrap_or_default();
     ApiResponse::new_serialized(json!({
-        "gateway": name.0,
-        "outcome": outcome,
-        "blocked": report.blocked,
+        "gateway": d.name,
+        "outcome": d.report.gateways.get(&d.name),
+        "blocked": d.report.blocked,
         "live": live_routes,
-        "desired": desired,
+        "desired": d.desired,
     }))
     .ok()
 }
@@ -430,6 +442,10 @@ async fn diff_gateway(state: GetState, permissions: GetPermissionManager, Path(i
 #[derive(Deserialize)]
 struct ModePayload {
     mode: String,
+    /// Switching to managed drops the gateway's routes the panel does not
+    /// know about; the admin confirms that list (see the 409 response).
+    #[serde(default)]
+    confirm_dropped: bool,
 }
 
 /// observe → managed takes over the gateway's whole `lite.routes` list.
@@ -443,6 +459,38 @@ async fn set_gateway_mode(
     permissions.has_admin_permission(INFRA)?;
     if p.mode != "observe" && p.mode != "managed" {
         return Err(bad("mode must be observe or managed"));
+    }
+    if p.mode == "managed" {
+        let current: Option<(String,)> = sqlx::query_as("SELECT mode FROM gate_gateways WHERE uuid = $1")
+            .bind(id)
+            .fetch_optional(state.database.read())
+            .await?;
+        if current.as_ref().is_some_and(|c| c.0 != "managed") {
+            let d = gateway_diff(&state, id).await?;
+            let live = match d.live {
+                Some(Ok(r)) => r,
+                Some(Err(e)) => {
+                    return Err(bad(format!("the gateway must be reachable to switch it to managed (its routes are checked first): {e}")));
+                }
+                None => return Err(bad("the gateway has no API client")),
+            };
+            if !d.report.blocked.is_empty() {
+                return Err(ApiResponse::errors(d.report.blocked));
+            }
+            let dropped: Vec<String> =
+                gate_sync::hosts(&live).difference(&gate_sync::hosts(&d.desired)).cloned().collect();
+            if !dropped.is_empty() && !p.confirm_dropped {
+                return Err(ApiResponse::new_serialized(json!({
+                    "errors": [format!(
+                        "switching {} to managed removes its routes for: {}. Import them first, or confirm.",
+                        d.name,
+                        dropped.join(", ")
+                    )],
+                    "dropped": dropped,
+                }))
+                .with_status(axum::http::StatusCode::CONFLICT));
+            }
+        }
     }
     sqlx::query("UPDATE gate_gateways SET mode = $2 WHERE uuid = $1").bind(id).bind(&p.mode).execute(state.database.write()).await?;
     activity.log("gate-routing:gateway.mode", json!({ "uuid": id, "mode": p.mode })).await;

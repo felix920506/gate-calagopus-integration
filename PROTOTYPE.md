@@ -21,6 +21,7 @@ Only Docker is needed: Rust builds run inside `rust:1-slim-bookworm` (`scripts/c
 | `extension/` | The Calagopus extension, in the archive layout: `Metadata.toml`, `backend/` (Rust), `frontend/` (React), `migrations/`. |
 | `scripts/package-extension.py` | Builds `dist/dev_felix920506_gaterouting.c7s.zip`, vendoring the four shared crates into `backend/vendor/`. |
 | `scripts/ext-dev-build.sh` | Dev loop: compiles the panel with the extension in a container made from the heavy image (about a minute per change). |
+| `deploy/` | Trial runbook, plus gateway host templates: Gate config for ingress and inner gateways, Caddy (TLS, token, IP allowlist), compose and nftables. |
 | `lab/` | Compose lab, Gate bootstrap configs, panel seed, `gatectl.yaml`, and the `lab.sh`, `e2e.sh`, `ext-e2e.sh` and `import-demo.sh` scripts. |
 
 ## The extension
@@ -84,7 +85,8 @@ lab/lab.sh build      # compile gatectl and the lab tools into lab/.run/bin
 lab/lab.sh up         # start the panel (heavy image) and the lab; seed the panel DB and the operator's edge records
 lab/lab.sh ext        # package the extension and install it in the lab panel (compiles on restart)
 lab/e2e.sh            # gatectl scenario (32 checks)
-lab/ext-e2e.sh        # extension scenario through its HTTP API (58 checks)
+lab/ext-e2e.sh        # extension scenario through its HTTP API (82 checks)
+lab/ui-smoke.sh       # after ext-e2e: every page in Chromium (Playwright), screenshots in lab/.run/ui/
 lab/import-demo.sh scan|commit   # gatectl import of a hand-written legacy setup
 lab/lab.sh ping 10.10.0.11:25565 --host survival.play.example.com --login
 ```
@@ -132,10 +134,11 @@ Topology:
 
 ## Not done yet
 
-- **Assigning a hostname inside the panel's create-server form.** New servers go to the pending queue instead, and an admin assigns from the extension page. An admin tab on the server's own page is also missing.
-- **The create hook is untested in the lab.** Creating a server needs Wings, which the lab doesn't run. The hook only inserts the pending row, the same thing "start from scratch" does, and that part is tested.
-- **Path inspector and graph view** (§7.5): the diff and the plan preview cover the debugging need for now.
+See [`deploy/README.md`](deploy/README.md) for running a trial, and its "Known limits" section:
+
+- **Create-server form:** there is no hostname field in it; the panel offers no form slot that would reach the create hook (STUDY F27). Admins assign on the server's **Hostnames** tab, and new servers wait in the queue meanwhile.
+- **The create hook is untested in the lab.** Creating a server needs Wings.
+- **Path inspector and graph view** (§7.5).
 - **Hostname rename:** remove and add instead.
-- **Node and allocation changes** are picked up by the interval pass, not by a hook.
-- **Real Cloudflare** and real TLS in front of the Gate APIs (the lab's Caddy uses plain HTTP).
-- **The admin page has only been type-checked and built** with the panel's frontend. It has not been clicked through in a browser.
+- **Node and allocation changes** are picked up by the interval pass.
+- **Untested externally:** real Cloudflare, and real TLS in front of the Gate APIs.
