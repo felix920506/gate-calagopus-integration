@@ -1,5 +1,104 @@
 <img src="assets/icon.svg" width="64" height="64" alt="">
 
-# gate-calagopus-integration
+# Gate Routing for Calagopus
 
-Created in [T3 Code](https://t3.codes).
+Give every Minecraft server on a [Calagopus](https://calagopus.com) panel its own hostname (`survival.play.example.com`) instead of an `ip:port`. Players connect through [Minekube Gate](https://gate.minekube.com) gateways in Lite mode, which route each connection by the hostname the player typed.
+
+The panel extension:
+- keeps the gateways' routes and the Cloudflare DNS records in step with the panel's servers;
+- handles chains of gateways (an ingress forwarding over PROXY protocol to inner gateways near the nodes), so the player's real IP survives every hop;
+- lets admins assign hostnames, or generates `<short id>.<zone>` after a grace period;
+- shows users their server's addresses, read-only.
+
+> **Status:** ready for a trial deployment. The design and its decisions are in [`docs/STUDY.md`](docs/STUDY.md), and what is still untested is in [Known limits](deploy/README.md#known-limits-of-the-trial-build).
+
+## How it works
+
+```
+player ──▶ edge-eu.play.example.com (A records you manage)
+             │
+             ▼
+     ingress Gate (Lite, direct) ──PROXY──▶ inner Gate (Lite, proxy mode) ──▶ node:port
+             ▲                                    ▲
+             └──────── routes applied by the panel extension ─────────────────┘
+
+survival.play.example.com  CNAME  edge-eu.play.example.com   (DNS-only, created by the panel)
+```
+
+- **Hostnames:** each hostname belongs to a server and points (CNAME) at an *edge target*, the DNS name of one or more ingress gateways.
+- **Routes:** for every gateway, the extension computes the path to the server's node, renders that gateway's `lite.routes` and applies them through Gate's API, inner gateways first.
+- **Observe before managing:** a gateway starts in *observe* mode, where the panel only shows what it would change. Switch it to *managed* when the diff looks right.
+- **Safety nets:**
+  - DNS records are tagged with the installation id, and records the panel didn't create are never touched.
+  - Large removals are held back until an admin confirms them.
+
+## Install on a panel
+
+You need:
+- Calagopus **1.2.11 or newer** with the `:heavy` image, which compiles extensions;
+- Gate **v0.83.4** on your gateway hosts;
+- a Cloudflare zone;
+- Docker on the machine where you build the archive.
+
+1. **Build the extension archive:**
+
+   ```sh
+   git clone https://github.com/felix920506/gate-calagopus-integration
+   cd gate-calagopus-integration
+   scripts/package-extension.py   # -> dist/dev_felix920506_gaterouting.c7s.zip
+   ```
+
+   This needs only Python 3.11+, and the panel does the compiling.
+2. **Set up the gateway hosts** from [`deploy/gate/`](deploy/gate/). There are templates for ingress and inner gateways, plus a Caddy front that adds TLS, a bearer token and an IP allowlist to Gate's otherwise unauthenticated API.
+3. **Back up the panel database,** then upload the archive under **Admin → Extensions**. The panel compiles it in the background (a few minutes) and restarts onto the new binary.
+4. **Configure** under Admin → Extensions → Gate Routing → Configure:
+   1. settings and the Cloudflare token;
+   2. gateways;
+   3. links, edge targets and zones;
+   4. import the existing routes, or start from scratch.
+5. **Go live one gateway at a time** by switching it from observe to managed.
+
+The full runbook, with rollback steps, monitoring and the Cloudflare token permissions, is in **[`deploy/README.md`](deploy/README.md)**. Read it before a production trial.
+
+## Use
+
+- **Admins:**
+  - Assign hostnames on a server's admin page (**Hostnames** tab), or from the pending queue on the extension's page.
+  - Each server may hold 1 hostname by default, and the limit can be raised per server.
+- **Users** see their server's addresses and whether they are live on the server's **Hostnames** page.
+- **Timing:** changes reach the gateways within seconds, and a background pass re-checks everything every 30 seconds.
+
+## Without the panel: `gatectl`
+
+`gatectl` runs the same reconcile logic from a YAML file. It reads servers from the Calagopus database but never writes to it. It is useful for trying the routing outside the panel:
+
+```sh
+scripts/cargo.sh build --release -p gatectl
+gatectl -c gatectl.yaml plan               # show route and DNS diffs, write nothing
+gatectl -c gatectl.yaml apply --watch 30   # apply, then keep reconciling
+```
+
+The other commands are `probe`, `render`, `import` and `pending`. An example config is [`lab/gatectl.yaml`](lab/gatectl.yaml).
+
+## Development
+
+All builds run in Docker, so no local Rust or Node toolchain is needed.
+
+| Task | Command |
+|---|---|
+| Unit tests | `scripts/cargo.sh test --workspace` |
+| Build gatectl and the lab tools | `lab/lab.sh build` |
+| Start the lab: a panel, five Gate instances, a Cloudflare mock and fake backends | `lab/lab.sh up` |
+| Install the extension in the lab panel (http://127.0.0.1:18000) | `lab/lab.sh ext` |
+| Run the extension's end-to-end checks through its HTTP API | `lab/ext-e2e.sh` |
+| Open every page in Chromium and take screenshots (run after `ext-e2e`) | `lab/ui-smoke.sh` |
+| Run the gatectl end-to-end checks | `lab/e2e.sh` |
+| Fast extension compile loop | `scripts/ext-dev-build.sh` |
+
+The repository layout, the lab topology and what each test checks are in [`PROTOTYPE.md`](PROTOTYPE.md).
+
+## Documents
+
+- [`docs/STUDY.md`](docs/STUDY.md): the design study, covering requirements, decisions D1–D14 and findings.
+- [`deploy/README.md`](deploy/README.md): the trial deployment runbook.
+- [`PROTOTYPE.md`](PROTOTYPE.md): the code layout, the lab and the test coverage.
