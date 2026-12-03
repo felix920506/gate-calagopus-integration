@@ -109,7 +109,9 @@ for g in $FA $FB $IN1 $IN2 $IN3; do api POST $A/gateways/$g/mode '{"mode":"manag
 api POST $A/sync >/dev/null
 
 echo "exposing on $DEMO_BIND..."
-fwd up -d --force-recreate >/dev/null 2>&1
+# on loopback the panel is already published at 127.0.0.1:18000
+if [ "$DEMO_BIND" = 127.0.0.1 ]; then fwd up -d --force-recreate edge-eu edge-ams >/dev/null 2>&1
+else fwd up -d --force-recreate >/dev/null 2>&1; fi
 until curl -fs -o /dev/null "http://$DEMO_BIND:18000/api/settings"; do sleep 1; done
 
 cat <<EOF

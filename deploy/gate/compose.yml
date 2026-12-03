@@ -1,6 +1,10 @@
-# One gateway host: Gate (Lite mode) plus Caddy in front of Gate's API.
-# Copy this directory to the host, pick ingress.yml or inner.yml as
-# gate/config.yml, fill in .env (see env.example), then `docker compose up -d`.
+# One gateway host: Gate (Lite mode), Caddy in front of Gate's API, and
+# optionally cloudflared for the HTTPS fallback through a Cloudflare Tunnel.
+# Tailscale runs on the host itself (not in a container), so Caddy sees the
+# tailnet interface. Copy this directory to the host, pick ingress.yml or
+# inner.yml as gate/config.yml, fill in .env (see env.example), then
+#   docker compose up -d                        tailnet (+ public HTTPS fallback)
+#   docker compose --profile tunnel up -d       tailnet + Cloudflare Tunnel fallback
 services:
   gate:
     # Pinned: the panel integration was tested against this release.
@@ -19,8 +23,18 @@ services:
     env_file: .env
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./enabled:/etc/caddy/enabled:ro
       - caddy-data:/data
       - caddy-config:/config
+    restart: unless-stopped
+
+  cloudflared:
+    profiles: [tunnel]
+    image: cloudflare/cloudflared:2025.11.1
+    network_mode: host
+    command: ["tunnel", "--no-autoupdate", "run"]
+    environment:
+      TUNNEL_TOKEN: ${CF_TUNNEL_TOKEN:-}
     restart: unless-stopped
 
 volumes:

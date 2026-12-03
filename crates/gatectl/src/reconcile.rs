@@ -4,7 +4,7 @@
 use crate::config::Config;
 use anyhow::Result;
 use cloudflare_dns::CloudflareClient;
-use gate_client::GateClient;
+use gate_client::{Endpoint, GateClient};
 pub use gate_sync::*;
 use std::collections::BTreeMap;
 
@@ -28,7 +28,15 @@ pub fn gate_clients(cfg: &Config) -> BTreeMap<String, GateClient> {
     let mut out = BTreeMap::new();
     for g in &cfg.gateways {
         let token = g.token_env.as_ref().and_then(|e| std::env::var(e).ok());
-        match GateClient::new(&g.api_url, token) {
+        let env = |v: &Option<String>| v.as_ref().and_then(|e| std::env::var(e).ok());
+        let fallback = g.api_fallback_url.as_deref().map(|u| {
+            let ep = Endpoint::new(u);
+            match (env(&g.access_client_id_env), env(&g.access_client_secret_env)) {
+                (Some(id), Some(secret)) => ep.cloudflare_access(&id, &secret),
+                _ => ep,
+            }
+        });
+        match GateClient::with_endpoints(Endpoint::new(&g.api_url), fallback, token) {
             Ok(c) => {
                 out.insert(g.name.clone(), c);
             }

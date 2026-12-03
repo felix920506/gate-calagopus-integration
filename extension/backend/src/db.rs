@@ -18,6 +18,15 @@ pub struct GatewayRow {
     #[serde(skip)]
     pub api_token_enc: Option<String>,
     pub has_token: bool,
+    /// HTTPS fallback, used only when `api_url` cannot be reached (D15).
+    pub api_fallback_url: Option<String>,
+    /// Cloudflare Access service token id, sent only to the fallback.
+    pub access_client_id: Option<String>,
+    #[serde(skip)]
+    pub access_client_secret_enc: Option<String>,
+    pub has_access_secret: bool,
+    /// The channel that answered in the last pass: `primary` or `fallback`.
+    pub api_channel: Option<String>,
     pub upstream_address: String,
     pub egress_ips: Vec<String>,
     pub reach_mode: String,
@@ -32,8 +41,9 @@ pub struct GatewayRow {
 
 pub async fn gateways(db: &PgPool) -> Result<Vec<GatewayRow>, sqlx::Error> {
     let rows = sqlx::query(
-        "SELECT uuid, name, api_url, api_token, upstream_address, egress_ips, reach_mode, mode, detected, \
-         known_hosts, last_sync_at, last_error FROM gate_gateways ORDER BY name",
+        "SELECT uuid, name, api_url, api_token, api_fallback_url, access_client_id, access_client_secret, api_channel, \
+         upstream_address, egress_ips, reach_mode, mode, detected, known_hosts, last_sync_at, last_error \
+         FROM gate_gateways ORDER BY name",
     )
     .fetch_all(db)
     .await?;
@@ -44,12 +54,18 @@ pub async fn gateways(db: &PgPool) -> Result<Vec<GatewayRow>, sqlx::Error> {
     for r in rows {
         let uuid: Uuid = r.try_get("uuid")?;
         let token: Option<String> = r.try_get("api_token")?;
+        let access_secret: Option<String> = r.try_get("access_client_secret")?;
         let mut g = GatewayRow {
             uuid,
             name: r.try_get("name")?,
             api_url: r.try_get("api_url")?,
             has_token: token.as_deref().map(|t| !t.is_empty()).unwrap_or(false),
             api_token_enc: token,
+            api_fallback_url: r.try_get("api_fallback_url")?,
+            access_client_id: r.try_get("access_client_id")?,
+            has_access_secret: access_secret.as_deref().is_some_and(|t| !t.is_empty()),
+            access_client_secret_enc: access_secret,
+            api_channel: r.try_get("api_channel")?,
             upstream_address: r.try_get("upstream_address")?,
             egress_ips: r.try_get("egress_ips")?,
             reach_mode: r.try_get("reach_mode")?,

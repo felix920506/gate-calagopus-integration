@@ -1,0 +1,20 @@
+// Tailnet policy fragment for Gate Routing (Tailscale or Headscale).
+// Merge into your policy file. Tagged devices have key expiry disabled, so a
+// gateway keeps its 100.x address and identity until you remove it.
+{
+	"tagOwners": {
+		// who may create auth keys / devices with these tags
+		"tag:gate-panel": ["autogroup:admin"],
+		"tag:gate":       ["autogroup:admin"],
+	},
+	"acls": [
+		// control channel: the panel host(s) to every gateway's API front
+		{"action": "accept", "src": ["tag:gate-panel"], "dst": ["tag:gate:8444"]},
+		// Gateways need no other tailnet access for the control channel.
+		// (Hops over the tailnet would add: tag:gate -> tag:gate:25565.)
+	],
+	"tests": [
+		{"src": "tag:gate-panel", "accept": ["tag:gate:8444"], "deny": ["tag:gate:22", "tag:gate:8080"]},
+		{"src": "tag:gate", "deny": ["tag:gate-panel:22", "tag:gate:8444"]},
+	],
+}

@@ -80,8 +80,16 @@ pub struct Settings {
 pub struct GatewayConfig {
     pub name: String,
     pub api_url: String,
+    /// HTTPS fallback, used only when `api_url` cannot be reached.
+    #[serde(default)]
+    pub api_fallback_url: Option<String>,
     #[serde(default)]
     pub token_env: Option<String>,
+    /// Cloudflare Access service token for the fallback, from these env vars.
+    #[serde(default)]
+    pub access_client_id_env: Option<String>,
+    #[serde(default)]
+    pub access_client_secret_env: Option<String>,
     pub upstream_address: String,
     #[serde(default)]
     pub egress_ips: Vec<IpAddr>,

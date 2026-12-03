@@ -3,7 +3,7 @@
 
 use crate::{db, hostnames, settings};
 use cloudflare_dns::CloudflareClient;
-use gate_client::GateClient;
+use gate_client::{Endpoint, GateClient};
 use gate_routing_core::dns::DnsOp;
 use gate_routing_core::hostname::resolve_zone;
 use gate_sync::{SyncInput, SyncReport};
@@ -59,17 +59,18 @@ pub fn last_pass() -> Option<LastPass> {
 pub async fn gate_clients(state: &State, rows: &[db::GatewayRow]) -> BTreeMap<String, GateClient> {
     let mut out = BTreeMap::new();
     for g in rows {
-        let token = match &g.api_token_enc {
-            Some(enc) if !enc.is_empty() => match state.database.decrypt_base64(enc).await {
-                Ok(t) => Some(t.to_string()),
-                Err(e) => {
-                    tracing::error!(gateway = %g.name, "gate routing: cannot decrypt the API token: {e:#}");
-                    continue;
-                }
-            },
-            _ => None,
+        let Ok(token) = decrypt(state, &g.name, "API token", &g.api_token_enc).await else { continue };
+        let Ok(access_secret) = decrypt(state, &g.name, "Access client secret", &g.access_client_secret_enc).await else {
+            continue;
         };
-        match GateClient::new(&g.api_url, token) {
+        let fallback = g.api_fallback_url.as_deref().filter(|u| !u.is_empty()).map(|u| {
+            let ep = Endpoint::new(u);
+            match (g.access_client_id.as_deref().filter(|i| !i.is_empty()), &access_secret) {
+                (Some(id), Some(secret)) => ep.cloudflare_access(id, secret),
+                _ => ep,
+            }
+        });
+        match GateClient::with_endpoints(Endpoint::new(&g.api_url), fallback, token) {
             Ok(c) => {
                 out.insert(g.name.clone(), c);
             }
@@ -77,6 +78,27 @@ pub async fn gate_clients(state: &State, rows: &[db::GatewayRow]) -> BTreeMap<St
         }
     }
     out
+}
+
+async fn decrypt(state: &State, gateway: &str, what: &str, enc: &Option<String>) -> Result<Option<String>, ()> {
+    match enc {
+        Some(enc) if !enc.is_empty() => match state.database.decrypt_base64(enc).await {
+            Ok(t) => Ok(Some(t.to_string())),
+            Err(e) => {
+                tracing::error!(gateway, "gate routing: cannot decrypt the {what}: {e:#}");
+                Err(())
+            }
+        },
+        _ => Ok(None),
+    }
+}
+
+/// What a client used, for the gateway row and the log.
+pub fn channel_of(c: &GateClient) -> Option<&'static str> {
+    c.channel().map(|ch| match ch {
+        gate_client::Channel::Primary => "primary",
+        gate_client::Channel::Fallback => "fallback",
+    })
 }
 
 pub fn cloudflare(token: &str, general: &settings::GeneralSettings) -> Option<CloudflareClient> {
@@ -164,14 +186,24 @@ async fn pass(state: &State, mode: Mode) -> Result<SyncReport, anyhow::Error> {
             _ if !report.blocked.is_empty() => Some(format!("not applied: {}", report.blocked.join("; "))),
             _ => None,
         };
+        let client = clients.get(&g.name);
+        let channel = client.and_then(channel_of);
+        if channel == Some("fallback") {
+            tracing::warn!(
+                gateway = %g.name,
+                "gate routing: primary API unreachable ({}), used the fallback",
+                client.and_then(|c| c.primary_error()).unwrap_or_default()
+            );
+        }
         sqlx::query(
-            "UPDATE gate_gateways SET detected = COALESCE($2, detected), known_hosts = $3, last_sync_at = now(), last_error = $4 \
-             WHERE uuid = $1",
+            "UPDATE gate_gateways SET detected = COALESCE($2, detected), known_hosts = $3, last_sync_at = now(), last_error = $4, \
+             api_channel = $5 WHERE uuid = $1",
         )
         .bind(g.uuid)
         .bind(detected.map(|d| serde_json::to_value(d).unwrap_or_default()))
         .bind(&hosts)
         .bind(error)
+        .bind(channel)
         .execute(db)
         .await?;
     }

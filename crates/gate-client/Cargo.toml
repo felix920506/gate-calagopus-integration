@@ -9,6 +9,10 @@ publish.workspace = true
 [dependencies]
 gate-routing-core.workspace = true
 reqwest.workspace = true
+url.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true

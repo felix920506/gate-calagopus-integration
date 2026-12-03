@@ -14,7 +14,7 @@ const ctx = await browser.newContext({ viewport: { width: 1440, height: 1000 } }
 const page = await ctx.newPage();
 page.on('pageerror', (e) => problems.push(`page error: ${e.message}`));
 // websocket token errors: the lab has no Wings behind the nodes
-page.on('console', (m) => m.type() === 'error' && !/websocket|status of 500/.test(m.text()) && problems.push(`console: ${m.text()}`));
+page.on('console', (m) => m.type() === 'error' && !/websocket|status of 500/i.test(m.text()) && problems.push(`console: ${m.text()}`));
 page.on('response', (r) => {
   if (r.url().includes('gate-routing') && r.status() >= 400) problems.push(`HTTP ${r.status()} ${r.url()}`);
 });

@@ -15,7 +15,32 @@ gateway to *managed*, and so you can step back at any point (see
 | Panel | Calagopus **1.2.11 or newer**, `:heavy` image (it compiles extensions). One primary process runs the background sync (`APP_PRIMARY`); others only serve the API. |
 | Gateways | Gate **v0.83.4** (pinned in [`gate/compose.yml`](gate/compose.yml); older versions get a warning in the panel) in Lite mode. |
 | DNS | A Cloudflare zone, and a [custom API token](#cloudflare-token). |
-| Network | Every gateway can reach the node addresses of the servers it routes to (or a set `gate_backend_host`), and the panel can reach each gateway's API port. |
+| Network | Every gateway can reach the node addresses of the servers it routes to (or a set `gate_backend_host`). |
+| Control channel | A tailnet ([Tailscale](https://tailscale.com) or self-hosted [Headscale](https://headscale.net)) with the panel host and every gateway on it. Optionally, for the fallback, a Cloudflare account with Zero Trust (free plan is enough), or a public port on each gateway. See [Control channels](#control-channels). |
+
+## Control channels
+
+The panel reaches each gateway's API (Gate's API is unauthenticated, so it
+always sits behind Caddy on the gateway, which checks a bearer token) in one
+of two ways (STUDY D15):
+
+| | Primary: tailnet | Fallback A: Cloudflare Tunnel | Fallback B: public HTTPS |
+|---|---|---|---|
+| URL in the panel | `http://100.x.y.z:8444` | `https://api-gw1.example.com` | `https://gw1.api.example.com:8443` |
+| Inbound port on the gateway | none (WireGuard, NAT traversal) | none (cloudflared dials out) | 8443 (+80 for ACME) from the panel's IPs |
+| Who may connect | tailnet policy: `tag:gate-panel` → `tag:gate:8444` | Cloudflare Access service token, checked at the edge and again by cloudflared | IP allowlist |
+| Encryption | WireGuard, end to end | TLS to Cloudflare, tunnel to the gateway; **Cloudflare sees the traffic** | TLS, end to end |
+| Bearer token | checked | checked | checked |
+
+- **Fallback rule:** the panel uses the fallback only when the primary cannot be *reached* (connect error or timeout). Any answer from the primary, including 401 or 502, is final, so a misconfigured primary is reported rather than hidden.
+- **One pass, one switch:** once the primary fails during a pass, the rest of that pass goes straight to the fallback. Each pass tries the primary first again.
+- **Visibility:** the gateway shows **via fallback** in the Gateways tab, and the panel logs `primary API unreachable … used the fallback`. When both are down, the error names both.
+- **Without a fallback**, a gateway whose tailnet path is down keeps its last routes (see [Safety nets](#safety-nets)), which is enough for many setups. The fallback is for when routes must keep changing while the tailnet path is down: tailscaled stopped on the gateway, a network that blocks WireGuard and the relays, or a tailnet misconfiguration.
+- **Plain `http://`** is accepted only for tailnet, private and loopback addresses; the panel rejects it for public addresses.
+
+### The panel host on the tailnet
+
+Install Tailscale on the panel's host (not in the container) and join it with a `tag:gate-panel` auth key. The panel container reaches `100.x` addresses through the host: Docker masquerades the container's traffic onto `tailscale0`, so the gateways see the panel host's tailnet address. Merge [`tailscale/policy.hujson`](tailscale/policy.hujson) into your tailnet policy. With Headscale, use the same `acls` block and `headscale preauthkeys create --tags tag:gate`.
 
 ## 1. Gateways
 
@@ -26,36 +51,26 @@ For each gateway host, copy [`gate/`](gate/) and:
    - `inner.yml` for gateways behind other gateways. They take only PROXY-protocol connections, and their `proxyProtocolTrustedProxies` must list the egress IPs of every gateway that links to them.
      - Gate does not hot-reload this list: a change needs a restart of the inner gateway, which drops the players connected through it. List future upstreams ahead of time (a CIDR covering your ingress hosts), or restart inner gateways one at a time while the other carries new connections. Re-probe them in the panel afterwards.
    - Copy the one you chose to `gate/config.yml`.
-2. **Configure the API front.**
-   - Fill in `.env` from `env.example`: the API hostname, a random token (`openssl rand -hex 32`), and the panel's IPs.
-   - Caddy terminates TLS, checks the bearer token and the source IP, and forwards to Gate's API on `127.0.0.1:8080`. Gate's API has no authentication of its own, so never expose port 8080.
-3. **Firewall the host.** Adapt `nftables.conf`:
-   - The API port is reachable from the panel only.
+2. **Join the tailnet.** Install Tailscale on the host and run `tailscale up --auth-key=<tag:gate key> --hostname=<gateway name>`. Note `tailscale ip -4`: the panel's API URL is `http://<that address>:8444`. Tagged devices don't expire, so the address stays the same across reboots.
+3. **Configure the API front.** Fill in `.env` from `env.example` with a random token (`openssl rand -hex 32`). Caddy ([`gate/Caddyfile`](gate/Caddyfile)) serves:
+   - `:8444` for the tailnet: tailnet source addresses only, plus the token;
+   - `127.0.0.1:8445` for cloudflared: the token;
+   - optionally the public HTTPS site from `public-https.caddy`.
+
+   Gate's API has no authentication of its own, so never expose port 8080.
+4. **Choose a fallback (optional).**
+   - **Cloudflare Tunnel:** run [`cloudflare/gate-api-tunnel.sh`](cloudflare/gate-api-tunnel.sh) `create <gateway> <hostname>` with a setup token (the script lists the permissions it needs). It creates the tunnel, the Access app and the panel's service token, and writes `gateway.env` (append it to the gateway's `.env`) and `panel.env` (for the panel). The hostname must be one label below the zone, such as `api-gw1.example.com`, because Cloudflare's free certificate covers only `*.example.com`. Start with `docker compose --profile tunnel up -d`. `delete <gateway>` removes it all again.
+   - **Public HTTPS:** `mkdir -p enabled && cp public-https.caddy enabled/`, then set `API_HOSTNAME` and `PANEL_IPS` in `.env`.
+5. **Firewall the host.** Adapt `nftables.conf`. It replaces only its own table, so Tailscale's and Docker's rules stay; don't add `flush ruleset`.
+   - The API port 8444 is open on `tailscale0` only; port 8443 only with the public fallback.
    - Inner gateways take Minecraft traffic only from their upstream gateways. Anyone who can reach an inner gateway directly can claim any player IP in the PROXY header.
-4. **Start it:** `docker compose up -d`. Check with `docker compose logs gate`; it should log `running in lite mode` and `auto config reload enabled`.
+6. **Start it:** `docker compose up -d` (add `--profile tunnel` for the Cloudflare fallback). Check with `docker compose logs gate`; it should log `running in lite mode` and `auto config reload enabled`.
 
 Gate rewrites `config.yml` whenever the panel applies routes (`persist`, on by default), so a restarted gateway comes back with its last routes. The file is written in expanded form with comments removed: keep your template elsewhere. Only `lite.routes` is ever changed by the panel.
 
-### Option: API over Tailcat (no inbound API port)
+### Alternative: Tailcat
 
-Instead of Caddy on a public port, the gateway can offer its API through [Tailcat](https://github.com/tailscale/tailcat) (WireGuard with NAT traversal, no account or control plane). The gateway dials out, so it needs no open API port and may sit behind NAT. Templates are in [`tailcat/`](tailcat/).
-
-1. **Panel host, once:** `tailcat genkey --client --key=panel-client`. Its `nodekey:…` is the only key the gateways will accept.
-2. **Each gateway:**
-   - Run `tailcat genkey --key=default`. It prints the gateway's address, which is a secret.
-   - Install `tailcat-gate-api.service` with the panel's nodekey.
-   - Remove the API port (8443) and port 80 from the firewall, and stop Caddy.
-3. **Panel host, per gateway:**
-   - Create `/etc/gate-tailcat/<name>.env` with `TC_ADDR`, `BIND` and `PORT`.
-   - Enable `tailcat-forward@<name>` and `tailcat-watchdog@<name>.timer`.
-   - In the panel, set the gateway's API URL to `http://BIND:PORT` and clear its token.
-
-Tested with a VPS gateway (tailcat v0.8.0). The keys are saved, so addresses and access survive restarts and reboots on both sides without pairing again.
-- **Reboot recovery:** a forwarder that is already running did not recover when its gateway rebooted, but a new one connected at once. The watchdog therefore restarts it when the API stops answering, and the panel reached the gateway again about 30 s after its reboot.
-- **Caveats:**
-  - Tailcat is young (open-sourced in August 2026) and makes no stability promises.
-  - Its public relays are rate-limited, have no SLA, and keep metadata logs. You can run your own `derper` instead.
-  - Use it for the control channel only, not for player traffic.
+[Tailcat](https://github.com/tailscale/tailcat) also works for the control channel without an account or coordination server; templates are in [`tailcat/`](tailcat/). It was tested on a VPS gateway, but it is young (v0.8), its public relays have no SLA, and a running forwarder needs a watchdog to recover from a gateway reboot (STUDY F32). Prefer a tailnet; see STUDY §18.
 
 ## 2. Install the extension
 
@@ -76,7 +91,8 @@ Nothing below changes a gateway or DNS: new gateways start in **observe** mode.
    - Reserved names.
    - Note the **installation id**: every DNS record the panel creates carries it.
 2. **Gateways.** Add each one:
-   - The API URL, e.g. `https://gw-in-1.api.example.com:8443`, and its token.
+   - The API URL, e.g. `http://100.101.102.103:8444` on the tailnet, and its token.
+   - Optionally the **fallback API URL**, plus the **Access client ID and secret** for a Cloudflare Tunnel (from `panel.env`).
    - The **upstream address**: the `host:port` other gateways dial to reach this one.
    - Its **egress IPs**.
    - Which nodes or locations it reaches directly.
@@ -116,7 +132,7 @@ From then on:
   - The panel modifies only records tagged with its own installation id. Records from another panel (say staging), from gatectl, or made by hand are never touched.
   - An existing record at a name you assign is reported as a **conflict**, not overwritten.
   - If you clone the production database into a staging panel, change `gate_meta.instance_id` there **before** its first sync.
-- **Secrets.** Changing a gateway's API URL or the Cloudflare API base requires entering the token again, so a stored token is never sent somewhere new.
+- **Secrets.** Changing a gateway's API URL or fallback URL, or the Cloudflare API base, requires entering the token again (and the Access secret, for the fallback URL), so a stored secret is never sent somewhere new. The Access secret is sent only to the fallback. Redirects are never followed.
 - **Gateway down.** That gateway keeps its last routes. Other gateways and DNS carry on, using its last known state. Hop routes only point at inner gateways that already carry the hostname.
 
 ## Rolling back
@@ -133,6 +149,7 @@ From then on:
 - **Overview tab:**
   - the last pass and its duration;
   - each gateway's mode, Gate version and last error;
+  - **via fallback** on gateways whose primary channel was unreachable in the last pass;
   - held removals and issues.
 - **Hostnames tab:** routing (live / not live) and DNS state (synced, pending with the reason, conflict, error) for each hostname.
 - **Panel log:** look for warnings prefixed `gate routing:`.
@@ -155,6 +172,7 @@ A pass costs one record listing per zone, plus one lookup for each hostname that
 - **Testing:**
   - Real Cloudflare has been exercised with `lab/demo.sh` against a test zone: zone lookup, tagged DNS-only CNAMEs, create, delete, retarget and conflicts. Start the trial on a subdomain anyway.
   - The kit has run on a real VPS, as an ingress gateway in another region linked to inner gateways: Let's Encrypt for the API, the token and IP allowlist, the firewall, restarts, and a public player's IP kept across the hop.
+  - The control channels have run against that VPS: Tailscale as the primary, from the panel container through the host, and a Cloudflare Tunnel behind Access as the fallback. Tested: a tailnet outage (the panel switched to the fallback and a new hostname reached the gateway in 13 s), both channels down (the gateway kept its routes), recovery to the primary on the next pass, and a reboot (back on the tailnet with no manual step). Headscale has not been tried.
 - **Hostname rename:** remove the hostname and add the new one.
 
 ## Server transfers

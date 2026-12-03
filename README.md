@@ -27,6 +27,7 @@ survival.play.example.com  CNAME  edge-eu.play.example.com   (DNS-only, created 
 
 - **Hostnames:** each hostname belongs to a server and points (CNAME) at an *edge target*, the DNS name of one or more ingress gateways.
 - **Routes:** for every gateway, the extension computes the path to the server's node, renders that gateway's `lite.routes` and applies them through Gate's API, inner gateways first.
+- **Control channel:** the panel reaches each gateway's API over a Tailscale or Headscale tailnet, so gateways need no open API port. An HTTPS fallback (a Cloudflare Tunnel behind Access, or a public port) is used only when the tailnet path is down.
 - **Observe before managing:** a gateway starts in *observe* mode, where the panel only shows what it would change. Switch it to *managed* when the diff looks right.
 - **Safety nets:**
   - DNS records are tagged with the installation id, and records the panel didn't create are never touched.
@@ -37,6 +38,7 @@ survival.play.example.com  CNAME  edge-eu.play.example.com   (DNS-only, created 
 You need:
 - Calagopus **1.2.11 or newer** with the `:heavy` image, which compiles extensions;
 - Gate **v0.83.4** on your gateway hosts;
+- a tailnet (Tailscale, or self-hosted Headscale) joining the panel host and the gateways;
 - a Cloudflare zone;
 - Docker on the machine where you build the archive.
 
@@ -49,7 +51,7 @@ You need:
    ```
 
    This needs only Python 3.11+, and the panel does the compiling.
-2. **Set up the gateway hosts** from [`deploy/gate/`](deploy/gate/). There are templates for ingress and inner gateways, plus a Caddy front that adds TLS, a bearer token and an IP allowlist to Gate's otherwise unauthenticated API.
+2. **Set up the gateway hosts** from [`deploy/gate/`](deploy/gate/). There are templates for ingress and inner gateways. Gate's API has no authentication of its own, so a Caddy front checks a bearer token on every channel: the tailnet, and optionally a Cloudflare Tunnel ([`deploy/cloudflare/gate-api-tunnel.sh`](deploy/cloudflare/gate-api-tunnel.sh) sets it up) or a public HTTPS port.
 3. **Back up the panel database,** then upload the archive under **Admin → Extensions**. The panel compiles it in the background (a few minutes) and restarts onto the new binary.
 4. **Configure** under Admin → Extensions → Gate Routing → Configure:
    1. settings and the Cloudflare token;

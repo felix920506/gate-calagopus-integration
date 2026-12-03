@@ -21,6 +21,7 @@
 | D12 | **Each gateway accepts either only direct connections or only PROXY-protocol connections**, never both. Its *inbound mode* is `direct` or `proxy`. |
 | D13 | Imported hostnames that use **A/AAAA records are converted to a CNAME** to their edge target. |
 | D14 | **Gateways may only forward to `proxy`-mode gateways.** A link into a `direct` gateway is rejected, because every player would then appear to come from the upstream gateway's IP. So `direct` gateways are ingress-only and `proxy` gateways are inner-only, and every gateway-to-gateway hop carries the client IP in a PROXY header. |
+| D15 | **Control channels:** the panel reaches each gateway's API over a **tailnet** (Tailscale or Headscale) by default, with an optional **HTTPS fallback** (a Cloudflare Tunnel behind Access, or a public port). The fallback is used only when the primary cannot be reached. Gate's API always sits behind Caddy on the gateway, which checks a bearer token on every channel. See §19. |
 
 ## 1. Scope
 
@@ -437,7 +438,7 @@ api: { enabled: true, bind: 127.0.0.1:8080 }
 ```
 
 Each gateway also needs:
-- Caddy on `:8443` with TLS and a bearer token, firewalled to the panel's IP. The token is stored per gateway.
+- Caddy in front of the API with a bearer token on every channel (D15, §19): `:8444` for the tailnet, `127.0.0.1:8445` for cloudflared, and optionally `:8443` with TLS for a public fallback. The token is stored per gateway.
 - A firewall on its Minecraft port. A `proxy`-mode gateway should accept connections **only** from its upstreams' egress IPs; players can't use it directly anyway (D12).
 - Gate running with auto-reload on, which `persist` requires.
 
@@ -445,7 +446,7 @@ Each gateway also needs:
 
 ## 10. Security
 
-1. **Gateway APIs:** loopback only, reached through TLS plus a per-gateway bearer token, firewalled to the panel. Tokens are stored encrypted.
+1. **Gateway APIs:** loopback only, reached through Caddy with a per-gateway bearer token, over the tailnet or an authenticated HTTPS fallback (§19). Tokens and Access secrets are stored encrypted.
 2. **Switching a gateway to managed** requires an explicit admin confirmation of the exact diff (by hash), so the panel can't wipe an unmanaged gateway by mistake.
 3. **Backends:** come only from server allocations or registered gateways' `upstream_address`, never from free text. Static routes are admin-only and are shown verbatim in the diff.
 4. **Chain trust:** links are only allowed into `proxy` gateways (D14), and only when the target gateway's trusted proxies cover every upstream's egress IPs. `proxy` gateways are firewalled to those IPs, so no other host in a trusted (private) range can inject headers.
@@ -459,7 +460,8 @@ Each gateway also needs:
 | Panel down | Every gateway serves its persisted routes, and DNS stays as it is. |
 | Inner gateway down | Ingress routes with several next hops fail over (`sequential`). With a single hop, players get the ingress fallback "offline" MOTD. |
 | Ingress gateway down | DNS round-robin across the target's A records still includes it. Health-based DNS is the operator's concern (D8). |
-| Gateway API unreachable | That gateway keeps its last routes. New hostnames that need it stay *pending sync* with no DNS record. Other hostnames are unaffected. |
+| Gateway API unreachable on the tailnet | The fallback, if configured, carries the pass (D15). |
+| Gateway API unreachable on every channel | That gateway keeps its last routes. New hostnames that need it stay *pending sync* with no DNS record. Other hostnames are unaffected. |
 | Gateway restarted | Routes reload from its persisted file. A version mismatch makes the panel re-apply. |
 | Operator edits a managed gateway's config by hand | Route edits are overwritten. Restart-required edits surface as errors, and `detected` is refreshed so changed trust settings get re-validated. |
 | Cloudflare unavailable | Gate routing continues. Records show `dns_state = error` and retry. |
@@ -610,4 +612,56 @@ Tested with tailcat v0.8.0, the Tokyo VPS gateway and the lab panel.
 |---|---|---|
 | F32 | A running `tailcat forward` does not recover when the serving peer reboots (v0.8.0); a new one connects immediately. | A watchdog timer probes the API through the forwarder and restarts it (`deploy/tailcat/`). |
 | F33 | For hops across NAT, the overlay must keep a stable source IP per peer, or the PROXY-protocol trust list loses its meaning. | Prefer routed overlays (Tailscale/Headscale, ZeroTier) to relaying proxies (Pangolin) for gateway hops. |
+
+## 19. Control channels: tailnet first, HTTPS fallback (2026-12-03)
+
+D15 follows from §18: a routed overlay gives the panel an authenticated path to every gateway with no inbound port, and an HTTPS fallback keeps routes changeable when that path is down.
+
+### Design
+
+**One front, several doors.** Gate's API listens on `127.0.0.1:8080` and is unauthenticated. Caddy on the gateway is the only way in, and every door checks the same per-gateway bearer token:
+
+| Door | Listener | Who gets there |
+|---|---|---|
+| Tailnet (primary) | `:8444`, source must be in `100.64.0.0/10` or `fd7a:115c:a1e0::/48`, and the firewall opens 8444 only on `tailscale0` | Tailnet policy: `tag:gate-panel → tag:gate:8444` |
+| Cloudflare Tunnel (fallback A) | `127.0.0.1:8445`, reached only by cloudflared on the host | Cloudflare Access with a service token, then cloudflared checks the Access JWT again (`originRequest.access`) |
+| Public HTTPS (fallback B) | `:8443` with TLS | Source-IP allowlist |
+
+The token stays on every door as a second layer: a tailnet policy that is too broad (the default policy allows everything) or an Access app removed by mistake does not open the API.
+
+**Panel side.**
+- A gateway has `api_url` (primary), an optional `api_fallback_url`, and an optional Access client ID and secret, sent only to the fallback. The bearer token goes to both.
+- `GateClient` tries the primary and moves to the fallback only on a transport error (connect failure, timeout). Any HTTP answer from the primary is final: falling back on a 401 or 502 would hide a misconfiguration and send the token somewhere it was not needed.
+- After a transport error, the client skips the primary for the rest of the pass (one connect timeout per pass, not per call). The next pass tries the primary first again.
+- Replaying `ApplyConfig` on the fallback after a timeout is safe: if the primary did apply it, the `if_match` version no longer matches, and the usual stale-version path re-reads and re-applies the same routes.
+- The channel that answered is stored per gateway (`api_channel`) and shown as **via fallback**. The panel logs a warning with the primary's error. When the fallback fails too, the error names both.
+- `http://` URLs are refused unless the host is loopback, private, CGNAT (tailnet), ULA, a single-label name or `*.ts.net`. Redirects are never followed, so the token can't be redirected elsewhere. Changing either URL requires re-entering the token, and changing the fallback URL also requires re-entering the Access secret (extends F22).
+
+**Why the tailnet is primary.** It is end-to-end encrypted, needs no inbound port, and survives NAT. Its policy gives per-tag access control, and tagged devices keep their address with no key expiry. The same overlay can later carry NAT-crossing hops with stable source IPs (F33). A Cloudflare Tunnel needs no port either, but Cloudflare terminates TLS and sees the API traffic and the token, so it is the fallback, not the default.
+
+**Panel host.** Tailscale runs on the host, not in the panel container. The container reaches `100.x` through the host, because Docker masquerades it onto `tailscale0`, so no change to the panel's compose file is needed. Gateways see the panel host's tailnet address.
+
+**Enrollment (deferred).** Today an admin creates a `tag:gate` auth key and enters the gateway's `100.x` address. With a Tailscale OAuth client (`auth_keys` and `devices:core`), or a Headscale API key, the panel could mint a one-off key per gateway, show an install command, find the device's address itself, and remove the device when the gateway is deleted.
+
+### Tested
+
+On the Tokyo VPS, with the lab panel and the real `whyment.ai` zone:
+- **Tailnet:** the panel container reached the gateway at 74 ms over a direct path (`tailscale ping`: 39 ms via the VPS's public address). From the public IP, port 8444 timed out, and a wrong token got 401.
+- **Tunnel:** with the service token and the bearer token, 200. Without the service token, or with a wrong secret, Access answered 401. With the service token but no bearer token, Caddy answered 401. On a hostname without an Access app, cloudflared itself answered 403.
+- **Failover:**
+  - After `tailscale down` on the gateway, the probe answered over the fallback in 6.7 s (a 5 s connect timeout plus the tunnel).
+  - A new hostname assigned meanwhile was on the gateway 13 s later.
+  - After `tailscale up`, the next pass used the primary again, with the same address.
+- **Both down:** the gateway kept its routes and the error named both channels.
+- **Reboot:** the VPS answered on the tailnet again 136 s after `reboot` (mostly the VPS's own boot), with Tailscale, the firewall, Caddy, Gate and cloudflared all back with nothing done by hand.
+- **Tests:** `gate-client` unit tests (fallback only on transport errors, Access headers only to the fallback, the URL rules); `lab/ext-e2e.sh` checks for the fallback, the URL rules and the secret re-entry (93 checks).
+- **Setup script:** `deploy/cloudflare/gate-api-tunnel.sh create` and `delete` were run against the real account, with a temporary connector in between.
+
+| # | Finding | Resolution |
+|---|---|---|
+| F34 | Cloudflare's free Universal SSL covers `zone` and `*.zone` only. A tunnel hostname two levels down (`api.gw.example.com`) fails the TLS handshake at the edge. | The setup script refuses such names and suggests `api-gw.example.com`. |
+| F35 | With cloudflared stopped, Cloudflare answers HTTP 530 (error 1033), which is not a transport error. | Reported as "Cloudflare cannot reach the gateway's tunnel; is cloudflared running?". It is final, like any answer. |
+| F36 | Access redirects requests without a valid service token to its login page (302), unless `service_auth_401_redirect` is set. | The script sets it. The client treats any 3xx as unauthorized and never follows redirects. |
+| F37 | `flush ruleset` in a host firewall file removes Tailscale's and Docker's tables until they restart. | The template replaces only its own table (`table inet gate; delete table inet gate`). |
+| F38 | Lab only: a reverse SSH tunnel whose client died left a server-side session holding the forwarded ports, so every reconnect failed with "remote port forwarding failed". | `ClientAliveInterval`/`ClientAliveCountMax` on the VPS's sshd. Another reason to carry hops on an overlay (F33). |
 

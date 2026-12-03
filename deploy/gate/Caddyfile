@@ -1,12 +1,34 @@
-# TLS + bearer token + source-IP allowlist in front of Gate's API, which has
-# no authentication of its own and listens on 127.0.0.1:8080 only.
-{$API_HOSTNAME}:8443 {
-	@allowed {
-		remote_ip {$PANEL_IPS}
+# The only way into Gate's API (STUDY D15). Gate listens on 127.0.0.1:8080
+# with no authentication; every channel below also requires the bearer token.
+
+# Primary channel: the tailnet. Plain HTTP: WireGuard already encrypts and
+# authenticates both ends, and the tailnet policy decides who may connect
+# (tag:gate-panel -> tag:gate:8444). The source-range check and the token are
+# second lines of defence, for a host without the firewall or a policy that
+# is too broad.
+http://:8444 {
+	@panel {
+		remote_ip 100.64.0.0/10 fd7a:115c:a1e0::/48
 		header Authorization "Bearer {$GATE_API_TOKEN}"
 	}
-	handle @allowed {
+	handle @panel {
 		reverse_proxy 127.0.0.1:8080
 	}
 	respond "unauthorized" 401
 }
+
+# HTTPS fallback through a Cloudflare Tunnel: cloudflared on this host
+# connects here (loopback only). Cloudflare Access checks the panel's service
+# token at the edge, cloudflared checks the Access JWT again, and the token
+# is checked here.
+http://:8445 {
+	bind 127.0.0.1 ::1
+	@panel header Authorization "Bearer {$GATE_API_TOKEN}"
+	handle @panel {
+		reverse_proxy 127.0.0.1:8080
+	}
+	respond "unauthorized" 401
+}
+
+# HTTPS fallback on a public port instead: cp public-https.caddy enabled/
+import /etc/caddy/enabled/*.caddy

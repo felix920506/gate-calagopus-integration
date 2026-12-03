@@ -13,7 +13,7 @@ Only Docker is needed: Rust builds run inside `rust:1-slim-bookworm` (`scripts/c
 |---|---|
 | `crates/core` (`gate-routing-core`) | Pure logic with no I/O. It covers:<br>• the model and Lite route type<br>• graph validation (DAG, D12/D14, trust coverage)<br>• path computation and route rendering<br>• Gate config parsing<br>• the Cloudflare DNS planner (create, update, delete, adopt, convert, conflict)<br>• the import classifier |
 | `crates/sync` (`gate-sync`) | One reconcile pass, shared by `gatectl` and the extension: probe, render, apply inner gateways first with ready-hop gating, then DNS for live hostnames. The caller persists what it learned about each gateway. |
-| `crates/gate-client` | ConnectRPC/JSON client for `GetStatus`, `GetConfig` and `ApplyConfig`. |
+| `crates/gate-client` | ConnectRPC/JSON client for `GetStatus`, `GetConfig` and `ApplyConfig`, with a primary and an optional fallback endpoint (D15) and the API URL rules. |
 | `crates/cloudflare` | Cloudflare v4 DNS records client: list by comment/name, CRUD, batch. |
 | `crates/gatectl` | Command-line controller reading a YAML file instead of the extension's tables. |
 | `crates/cf-mock` | In-memory fake of the Cloudflare endpoints used. It enforces CNAME exclusivity and all-or-nothing batches. |
@@ -21,7 +21,7 @@ Only Docker is needed: Rust builds run inside `rust:1-slim-bookworm` (`scripts/c
 | `extension/` | The Calagopus extension, in the archive layout: `Metadata.toml`, `backend/` (Rust), `frontend/` (React), `migrations/`. |
 | `scripts/package-extension.py` | Builds `dist/dev_felix920506_gaterouting.c7s.zip`, vendoring the four shared crates into `backend/vendor/`. |
 | `scripts/ext-dev-build.sh` | Dev loop: compiles the panel with the extension in a container made from the heavy image (about a minute per change). |
-| `deploy/` | Trial runbook, plus gateway host templates: Gate config for ingress and inner gateways, Caddy (TLS, token, IP allowlist), compose and nftables. |
+| `deploy/` | Trial runbook, plus gateway host templates: Gate config for ingress and inner gateways, Caddy (token on the tailnet, tunnel and public doors), compose with an optional cloudflared, nftables, a tailnet policy fragment, the Cloudflare Tunnel setup script, and the Tailcat alternative. |
 | `lab/` | Compose lab, Gate bootstrap configs, panel seed, `gatectl.yaml`, and the `lab.sh`, `e2e.sh`, `ext-e2e.sh` and `import-demo.sh` scripts. |
 
 ## The extension
@@ -85,7 +85,7 @@ lab/lab.sh build      # compile gatectl and the lab tools into lab/.run/bin
 lab/lab.sh up         # start the panel (heavy image) and the lab; seed the panel DB and the operator's edge records
 lab/lab.sh ext        # package the extension and install it in the lab panel (compiles on restart)
 lab/e2e.sh            # gatectl scenario (32 checks)
-lab/ext-e2e.sh        # extension scenario through its HTTP API (82 checks)
+lab/ext-e2e.sh        # extension scenario through its HTTP API (93 checks)
 lab/ui-smoke.sh       # after ext-e2e: every page in Chromium (Playwright), screenshots in lab/.run/ui/
 lab/import-demo.sh scan|commit   # gatectl import of a hand-written legacy setup
 lab/lab.sh ping 10.10.0.11:25565 --host survival.play.example.com --login
@@ -141,4 +141,4 @@ See [`deploy/README.md`](deploy/README.md) for running a trial, and its "Known l
 - **Path inspector and graph view** (§7.5).
 - **Hostname rename:** remove and add instead.
 - **Node and allocation changes** are picked up by the interval pass.
-- **Externally tested:** a real Cloudflare zone (`lab/demo.sh` with `DEMO_CF_ZONE`), and a real VPS gateway with TLS (STUDY F31).
+- **Externally tested:** a real Cloudflare zone (`lab/demo.sh` with `DEMO_CF_ZONE`), a real VPS gateway with TLS (STUDY F31), and the control channels on that VPS: Tailscale as the primary, a Cloudflare Tunnel behind Access as the fallback, failover and reboot (STUDY §19).

@@ -532,6 +532,9 @@ const emptyGateway = {
   name: '',
   api_url: '',
   api_token: '',
+  api_fallback_url: '',
+  access_client_id: '',
+  access_client_secret: '',
   upstream_address: '',
   egress_ips: '',
   reach_mode: 'none',
@@ -559,6 +562,9 @@ function Gateways() {
             name: g.name,
             api_url: g.api_url,
             api_token: '',
+            api_fallback_url: g.api_fallback_url ?? '',
+            access_client_id: g.access_client_id ?? '',
+            access_client_secret: '',
             upstream_address: g.upstream_address,
             egress_ips: g.egress_ips.join(', '),
             reach_mode: g.reach_mode,
@@ -575,6 +581,8 @@ function Gateways() {
         const body = {
           ...form,
           api_token: form.api_token === '' && editing !== 'new' ? undefined : form.api_token,
+          access_client_secret:
+            form.access_client_secret === '' && editing !== 'new' ? undefined : form.access_client_secret,
           egress_ips: form.egress_ips
             .split(/[\s,]+/)
             .map((s) => s.trim())
@@ -626,6 +634,17 @@ function Gateways() {
                 <Table.Td>
                   {g.api_url}
                   {g.has_token ? ' (token set)' : ''}
+                  {g.api_fallback_url && (
+                    <Text size='xs' c='dimmed'>
+                      fallback {g.api_fallback_url}
+                      {g.has_access_secret ? ' (Access token set)' : ''}
+                    </Text>
+                  )}
+                  {g.api_channel === 'fallback' && (
+                    <Badge miw='max-content' color='yellow' title='The primary API was unreachable in the last pass'>
+                      via fallback
+                    </Badge>
+                  )}
                 </Table.Td>
                 <Table.Td>{g.upstream_address}</Table.Td>
                 <Table.Td>
@@ -727,7 +746,7 @@ function Gateways() {
             <TextInput label='Name' value={form.name} onChange={(e) => setForm({ ...form, name: e.currentTarget.value })} />
             <TextInput
               label='API URL'
-              description="Gate's API, ideally behind a TLS proxy that checks a bearer token"
+              description='Primary: the API front on the tailnet, e.g. http://100.x.y.z:8444'
               value={form.api_url}
               onChange={(e) => setForm({ ...form, api_url: e.currentTarget.value })}
             />
@@ -736,6 +755,28 @@ function Gateways() {
               placeholder={editing === 'new' ? 'none' : 'unchanged'}
               value={form.api_token}
               onChange={(e) => setForm({ ...form, api_token: e.currentTarget.value })}
+            />
+          </Group>
+          <Group grow>
+            <TextInput
+              label='Fallback API URL'
+              description='Optional https:// URL, used only when the primary cannot be reached'
+              placeholder='none'
+              value={form.api_fallback_url}
+              onChange={(e) => setForm({ ...form, api_fallback_url: e.currentTarget.value })}
+            />
+            <TextInput
+              label='Access client ID'
+              description='Cloudflare Access service token, for a fallback behind a Cloudflare Tunnel'
+              placeholder='none'
+              value={form.access_client_id}
+              onChange={(e) => setForm({ ...form, access_client_id: e.currentTarget.value })}
+            />
+            <PasswordInput
+              label='Access client secret'
+              placeholder={editing === 'new' ? 'none' : 'unchanged'}
+              value={form.access_client_secret}
+              onChange={(e) => setForm({ ...form, access_client_secret: e.currentTarget.value })}
             />
           </Group>
           <Group grow>

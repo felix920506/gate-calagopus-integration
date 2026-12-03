@@ -190,7 +190,7 @@ check "...and not taken over" "$dns" 'calagopus-gate:staging:00000000-0000-4000-
 api DELETE $A/hostnames/$TAKEN >/dev/null
 check "an edge target's own name cannot be assigned" "$(api POST $A/hostnames "{\"server\":\"$CREA\",\"hostname\":\"edge-eu.play.example.com\"}")" "edge target name"
 check "names under an edge target can" "$(api POST $A/hostnames "{\"server\":\"$CREA\",\"hostname\":\"mc.edge-eu.play.example.com\"}")" "HTTP 200"
-check "a gateway's URL cannot change without its token" "$(api PATCH $A/gateways/$IN1 '{"api_url":"http://203.0.113.1:8443"}')" "re-enter the API token"
+check "a gateway's URL cannot change without its token" "$(api PATCH $A/gateways/$IN1 '{"api_url":"https://203.0.113.1:8443"}')" "re-enter the API token"
 gen=$(body GET $A/settings | jq -c .general)
 put_general() { api PUT $A/settings "{\"general\":$1}"; }
 check "the Cloudflare API base cannot change without the token" "$(put_general "$(echo "$gen" | jq -c '.cloudflare_api_base="http://203.0.113.1/client/v4"')")" "re-enter the Cloudflare API token"
@@ -203,6 +203,27 @@ put_general "$gen" >/dev/null
 
 echo "== permissions"
 check "status needs an admin session" "$(curl -sS -o /dev/null -w '%{http_code}' $PANEL$A/status)" "401"
+
+echo "== control channels (D15)"
+check "plain http to a public address is refused" "$(api PATCH $A/gateways/$IN2 '{"api_url":"http://198.51.100.7:8444"}')" "HTTP 400"
+check "a tailnet address may use plain http" "$(api PATCH $A/gateways/$IN2 '{"api_fallback_url":"http://100.100.1.2:8444"}')" "HTTP 200"
+# primary: an address nothing answers on; fallback: gw-in-2's real API
+api PATCH $A/gateways/$IN2 '{"api_url":"http://10.50.0.99:8080","api_fallback_url":"http://10.50.0.12:8080"}' >/dev/null
+p=$(body POST $A/gateways/$IN2/probe)
+check "unreachable primary: the probe goes through the fallback" "$(echo "$p" | jq -c '{ok,channel}')" '{"ok":true,"channel":"fallback"}'
+check "...and says why" "$(echo "$p" | jq -r .primary_error)" "10.50.0.99"
+s=$(body POST $A/sync)
+check "a pass over the fallback applies normally" "$(echo "$s" | jq -r '.gateways["gw-in-2"].error')" "false"
+check "...the gateway row shows the channel" "$(body GET $A/gateways | jq -r '.[]|select(.name=="gw-in-2").api_channel')" "fallback"
+check "...and still routes" "$(ping 10.10.0.12:25565 --host survival.play.example.com --login)" "fra-"
+api PATCH $A/gateways/$IN2 '{"api_url":"http://10.50.0.98:8080","api_fallback_url":"http://10.50.0.97:8080"}' >/dev/null
+check "both unreachable: the error names both" "$(body POST $A/gateways/$IN2/probe | jq -r .error)" "fallback unreachable too"
+check "a token-protected gateway: a new fallback needs the token again" \
+  "$(api PATCH $A/gateways/$IN1 '{"api_fallback_url":"https://elsewhere.example.com"}')" "re-enter the API token"
+api PATCH $A/gateways/$IN2 '{"api_url":"http://10.50.0.12:8080","api_fallback_url":""}' >/dev/null
+p=$(body POST $A/gateways/$IN2/probe)
+check "back on the primary once it answers" "$(echo "$p" | jq -c '{ok,channel}')" '{"ok":true,"channel":"primary"}'
+check "...with the fallback cleared" "$(body GET $A/gateways | jq -r '.[]|select(.name=="gw-in-2").api_fallback_url')" "null"
 
 echo "== removal limit"
 put_general "$(echo "$gen" | jq -c '.removal_limit=1')" >/dev/null
