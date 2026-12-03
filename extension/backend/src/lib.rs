@@ -17,6 +17,7 @@ use std::sync::Arc;
 
 mod db;
 mod hostnames;
+mod kinds;
 mod model;
 mod reconciler;
 mod routes;
@@ -43,8 +44,17 @@ impl Extension for ExtensionStruct {
                 Ok(())
             })
         });
-        Server::register_update_handler(ListenerPriority::Normal, |_server, options, query_builder, _state, _tx| {
+        Server::register_update_handler(ListenerPriority::Normal, |server, options, query_builder, _state, tx| {
             Box::pin(async move {
+                // A new egg may change whether the server is routed (D16).
+                if let Some(egg) = options.egg_uuid
+                    && egg != server.egg.uuid
+                {
+                    let s = [server.uuid];
+                    let before = kinds::decisions(&mut **tx, Some(&s), None).await?;
+                    let after = kinds::decisions(&mut **tx, Some(&s), Some((server.uuid, egg))).await?;
+                    kinds::requeue(&mut **tx, &before, &after).await?;
+                }
                 if let Some(fl) = &options.feature_limits
                     && let Some(v) = limit_from(fl.parse_extended::<model::ExtendedApiServerFeatureLimits>().ok())
                 {
@@ -60,8 +70,14 @@ impl Extension for ExtensionStruct {
 
         // New servers wait for an admin to assign a hostname; one is generated
         // from the short id after the grace period, if one is configured (D4).
+        // Servers that are not Minecraft Java are left out (D16).
         Server::register_after_create_handler(ListenerPriority::Normal, |server, _options, state, tx| {
             Box::pin(async move {
+                if let Some(d) = kinds::decision(&mut **tx, server.uuid).await?
+                    && d.routing == gate_routing_core::kind::Routing::Exclude
+                {
+                    return Ok(());
+                }
                 let grace = settings::load(state).await.map(|(_, g)| g.hostname_grace_minutes).unwrap_or(0);
                 sqlx::query(
                     "INSERT INTO gate_pending_hostnames (server_uuid, deadline, note) \

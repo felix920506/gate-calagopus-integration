@@ -13,6 +13,9 @@ DO $$ BEGIN
     UPDATE servers SET gate_hostname_limit = 1;
     DELETE FROM settings WHERE key LIKE 'dev.felix920506.gaterouting::%';
   END IF;
+  IF to_regclass('public.gate_egg_routing') IS NOT NULL THEN
+    TRUNCATE gate_egg_routing, gate_server_routing;
+  END IF;
 END $$;
 
 INSERT INTO locations (uuid, name) VALUES
@@ -39,15 +42,24 @@ INSERT INTO users (uuid, username, email, admin) VALUES
 ON CONFLICT (uuid) DO NOTHING;
 
 INSERT INTO nests (uuid, author, name) VALUES
-  ('00000000-0000-4000-8000-000000000002', 'lab@example.invalid', 'Minecraft')
+  ('00000000-0000-4000-8000-000000000002', 'lab@example.invalid', 'Minecraft'),
+  ('00000000-0000-4000-8000-000000000004', 'lab@example.invalid', 'Rust')
 ON CONFLICT (uuid) DO NOTHING;
 
 INSERT INTO nest_eggs (uuid, nest_uuid, author, name, config_files, config_startup, config_stop, config_script,
                        startup_commands, features, docker_images, file_denylist) VALUES
   ('00000000-0000-4000-8000-000000000003', '00000000-0000-4000-8000-000000000002', 'lab@example.invalid', 'Paper',
-   '[]', '{}', '{"type":"command","value":"stop"}', '{"container":"debian:bookworm-slim","entrypoint":"bash","content":""}',
-   '{}', '{}', '{}', '{}')
-ON CONFLICT (uuid) DO UPDATE SET config_stop = EXCLUDED.config_stop, config_script = EXCLUDED.config_script;
+   '[]', '{"done":[")! For help, type "]}', '{"type":"command","value":"stop"}', '{"container":"debian:bookworm-slim","entrypoint":"bash","content":""}',
+   '{}', '{eula,java_version,pid_limit}', '{"Java 21":"ghcr.io/pterodactyl/yolks:java_21"}', '{}'),
+  -- not Minecraft Java (D16): detected as excluded
+  ('00000000-0000-4000-8000-000000000005', '00000000-0000-4000-8000-000000000002', 'lab@example.invalid', 'Vanilla Bedrock',
+   '[]', '{"done":["Server started."]}', '{"type":"command","value":"stop"}', '{"container":"debian:bookworm-slim","entrypoint":"bash","content":""}',
+   '{}', '{}', '{"Debian":"ghcr.io/parkervcp/yolks:debian"}', '{}'),
+  ('00000000-0000-4000-8000-000000000006', '00000000-0000-4000-8000-000000000004', 'lab@example.invalid', 'Rust',
+   '[]', '{"done":["Server startup complete"]}', '{"type":"command","value":"quit"}', '{"container":"debian:bookworm-slim","entrypoint":"bash","content":""}',
+   '{}', '{steam_disk_space}', '{"Rust":"ghcr.io/pterodactyl/games:rust"}', '{}')
+ON CONFLICT (uuid) DO UPDATE SET config_stop = EXCLUDED.config_stop, config_script = EXCLUDED.config_script,
+  config_startup = EXCLUDED.config_startup, features = EXCLUDED.features, docker_images = EXCLUDED.docker_images;
 
 INSERT INTO servers (uuid, uuid_short, node_uuid, owner_uuid, egg_uuid, name, memory, swap, disk, cpu, pinned_cpus,
                      startup, image) VALUES
@@ -55,8 +67,10 @@ INSERT INTO servers (uuid, uuid_short, node_uuid, owner_uuid, egg_uuid, name, me
   ('aa020000-0000-4000-8000-000000000041', x'0a020000'::int, '00000000-0000-4000-8000-000000000020', '00000000-0000-4000-8000-000000000001', '00000000-0000-4000-8000-000000000003', 'creative', 4096, 0, 10240, 200, '{}', 'java -jar server.jar', 'ghcr.io/example/paper'),
   ('aa030000-0000-4000-8000-000000000042', x'0a030000'::int, '00000000-0000-4000-8000-000000000021', '00000000-0000-4000-8000-000000000001', '00000000-0000-4000-8000-000000000003', 'skyblock', 4096, 0, 10240, 200, '{}', 'java -jar server.jar', 'ghcr.io/example/paper'),
   ('aa040000-0000-4000-8000-000000000043', x'0a040000'::int, '00000000-0000-4000-8000-000000000022', '00000000-0000-4000-8000-000000000001', '00000000-0000-4000-8000-000000000003', 'broken',   4096, 0, 10240, 200, '{}', 'java -jar server.jar', 'ghcr.io/example/paper'),
-  ('aa050000-0000-4000-8000-000000000044', x'0a050000'::int, '00000000-0000-4000-8000-000000000020', '00000000-0000-4000-8000-000000000001', '00000000-0000-4000-8000-000000000003', 'newbie',   4096, 0, 10240, 200, '{}', 'java -jar server.jar', 'ghcr.io/example/paper')
-ON CONFLICT (uuid) DO UPDATE SET node_uuid = EXCLUDED.node_uuid;
+  ('aa050000-0000-4000-8000-000000000044', x'0a050000'::int, '00000000-0000-4000-8000-000000000020', '00000000-0000-4000-8000-000000000001', '00000000-0000-4000-8000-000000000003', 'newbie',   4096, 0, 10240, 200, '{}', 'java -jar server.jar', 'ghcr.io/example/paper'),
+  ('aa060000-0000-4000-8000-000000000045', x'0a060000'::int, '00000000-0000-4000-8000-000000000020', '00000000-0000-4000-8000-000000000001', '00000000-0000-4000-8000-000000000006', 'rust-pvp', 4096, 0, 10240, 200, '{}', './RustDedicated', 'ghcr.io/pterodactyl/games:rust'),
+  ('aa070000-0000-4000-8000-000000000046', x'0a070000'::int, '00000000-0000-4000-8000-000000000020', '00000000-0000-4000-8000-000000000001', '00000000-0000-4000-8000-000000000005', 'bedrock',  4096, 0, 10240, 200, '{}', './bedrock_server', 'ghcr.io/parkervcp/yolks:debian')
+ON CONFLICT (uuid) DO UPDATE SET node_uuid = EXCLUDED.node_uuid, egg_uuid = EXCLUDED.egg_uuid;
 
 -- Undo transfers (lab/transfer-check.sh): back to the seeded node and
 -- allocations, and drop the extra node it creates.

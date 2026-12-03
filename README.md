@@ -8,7 +8,8 @@ The panel extension:
 - keeps the gateways' routes and the Cloudflare DNS records in step with the panel's servers;
 - handles chains of gateways (an ingress forwarding over PROXY protocol to inner gateways near the nodes), so the player's real IP survives every hop;
 - lets admins assign hostnames, or generates `<short id>.<zone>` after a grace period;
-- shows users their server's addresses, read-only.
+- shows users their server's addresses, read-only;
+- leaves out servers that aren't Minecraft Java (Bedrock, other games, bots). It recognizes them from their egg, and admins can override that per egg or per server.
 
 > **Status:** ready for a trial deployment. The design and its decisions are in [`docs/STUDY.md`](docs/STUDY.md), and what is still untested is in [Known limits](deploy/README.md#known-limits-of-the-trial-build).
 

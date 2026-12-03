@@ -1,12 +1,13 @@
 //! Admin API under `/api/admin/gate-routing`. These endpoints serve the
 //! extension's own admin page, so they are registered without OpenAPI docs.
 
-use crate::{db, hostnames, reconciler, settings};
+use crate::{db, hostnames, kinds, reconciler, settings};
 use axum::{
     extract::{Path, Query},
     routing::{get, post, put},
 };
 use gate_routing_core::import::{classify, GatewayRoutes};
+use gate_routing_core::kind::Routing;
 use gate_routing_core::model::RouteOverrides;
 use gate_routing_core::route::LiteRoute;
 use serde::Deserialize;
@@ -48,6 +49,9 @@ pub fn router(state: &State) -> OpenApiRouter<State> {
         .route("/nodes/{id}", put(update_node))
         .route("/servers", get(list_servers))
         .route("/servers/{id}/limit", put(set_limit))
+        .route("/servers/{id}/routing", put(set_server_routing))
+        .route("/eggs", get(list_eggs))
+        .route("/eggs/{id}/routing", put(set_egg_routing))
         .route("/hostnames", get(list_hostnames).post(create_hostname))
         .route("/hostnames/{id}", axum::routing::patch(update_hostname).delete(delete_hostname))
         .route("/pending", get(list_pending))
@@ -64,10 +68,13 @@ async fn status(state: GetState, permissions: GetPermissionManager) -> ApiRespon
     permissions.has_admin_permission(READ)?;
     let db = state.database.read();
     let (token, general) = settings::load(&state).await?;
+    let excluded: Vec<Uuid> = kinds::excluded(&mut *db.acquire().await?).await?.into_iter().collect();
     let counts: (i64, i64, i64) = sqlx::query_as(
-        "SELECT (SELECT count(*) FROM gate_hostnames), (SELECT count(*) FROM gate_pending_hostnames), \
+        "SELECT (SELECT count(*) FROM gate_hostnames), \
+         (SELECT count(*) FROM gate_pending_hostnames WHERE server_uuid <> ALL($1)), \
          (SELECT count(*) FROM gate_hostnames WHERE dns_state IN ('conflict','error'))",
     )
+    .bind(&excluded)
     .fetch_one(db)
     .await?;
     ApiResponse::new_serialized(json!({
@@ -879,6 +886,8 @@ async fn list_servers(state: GetState, permissions: GetPermissionManager, Query(
     .bind(rows.iter().map(|r| r.0).collect::<Vec<Uuid>>())
     .fetch_all(state.database.read())
     .await?;
+    let ids: Vec<Uuid> = rows.iter().map(|r| r.0).collect();
+    let decisions = kinds::decisions(&mut *state.database.read().acquire().await?, Some(&ids), None).await?;
     let out: Vec<_> = rows
         .into_iter()
         .map(|(uuid, name, short, limit, used, pending)| {
@@ -887,7 +896,10 @@ async fn list_servers(state: GetState, permissions: GetPermissionManager, Query(
                 .filter(|x| x.0 == uuid)
                 .map(|x| json!({ "uuid": x.1, "ip": x.2, "port": x.3, "primary": x.4 }))
                 .collect();
-            json!({ "uuid": uuid, "name": name, "uuid_short": short, "hostname_limit": limit, "hostnames": used, "pending": pending, "allocations": a })
+            let routing = decisions.get(&uuid);
+            let excluded = routing.is_some_and(|d| d.routing == Routing::Exclude);
+            json!({ "uuid": uuid, "name": name, "uuid_short": short, "hostname_limit": limit, "hostnames": used,
+                    "pending": pending && !excluded, "allocations": a, "routing": routing })
         })
         .collect();
     ApiResponse::new_serialized(out).ok()
@@ -914,19 +926,130 @@ async fn set_limit(
     ApiResponse::new_serialized(json!({})).ok()
 }
 
+// ---- server kinds (D16) ----------------------------------------------------
+
+#[derive(Deserialize)]
+struct RoutingPayload {
+    /// `route`, `exclude`, or null to follow the egg (or detection).
+    routing: Option<String>,
+}
+
+fn parse_routing(p: &RoutingPayload) -> Result<Option<&'static str>, ApiResponse> {
+    match p.routing.as_deref() {
+        None | Some("") | Some("auto") => Ok(None),
+        Some("route") => Ok(Some("route")),
+        Some("exclude") => Ok(Some("exclude")),
+        Some(_) => Err(bad("routing must be route, exclude or null")),
+    }
+}
+
+async fn list_eggs(state: GetState, permissions: GetPermissionManager) -> ApiResponseResult {
+    permissions.has_admin_permission(READ)?;
+    let db = state.database.read();
+    let counts: Vec<(Uuid, i64, i64)> = sqlx::query_as(
+        "SELECT s.egg_uuid, count(*), count(*) FILTER (WHERE EXISTS (SELECT 1 FROM gate_hostnames h WHERE h.server_uuid = s.uuid)) \
+         FROM servers s GROUP BY s.egg_uuid",
+    )
+    .fetch_all(db)
+    .await?;
+    let out: Vec<_> = kinds::eggs(&mut *db.acquire().await?, None)
+        .await?
+        .into_iter()
+        .map(|e| {
+            let c = counts.iter().find(|c| c.0 == e.uuid);
+            let mut v = serde_json::to_value(&e).unwrap_or_default();
+            v["servers"] = json!(c.map_or(0, |c| c.1));
+            v["servers_with_hostnames"] = json!(c.map_or(0, |c| c.2));
+            v
+        })
+        .collect();
+    ApiResponse::new_serialized(out).ok()
+}
+
+async fn set_egg_routing(
+    state: GetState,
+    permissions: GetPermissionManager,
+    activity: GetAdminActivityLogger,
+    Path(id): Path<Uuid>,
+    shared::Payload(p): shared::Payload<RoutingPayload>,
+) -> ApiResponseResult {
+    permissions.has_admin_permission(MANAGE)?;
+    let routing = parse_routing(&p)?;
+    let mut tx = state.database.write().begin().await?;
+    let servers: Vec<(Uuid,)> = sqlx::query_as("SELECT uuid FROM servers WHERE egg_uuid = $1").bind(id).fetch_all(&mut *tx).await?;
+    let servers: Vec<Uuid> = servers.into_iter().map(|s| s.0).collect();
+    let before = kinds::decisions(&mut tx, Some(&servers), None).await?;
+    match routing {
+        None => sqlx::query("DELETE FROM gate_egg_routing WHERE egg_uuid = $1").bind(id).execute(&mut *tx).await?,
+        Some(r) => sqlx::query(
+            "INSERT INTO gate_egg_routing (egg_uuid, routing) VALUES ($1, $2) ON CONFLICT (egg_uuid) DO UPDATE SET routing = $2",
+        )
+        .bind(id)
+        .bind(r)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| match &e {
+            sqlx::Error::Database(d) if d.is_foreign_key_violation() => bad("egg not found"),
+            _ => e.into(),
+        })?,
+    };
+    let after = kinds::decisions(&mut tx, Some(&servers), None).await?;
+    let (queued, dequeued) = kinds::requeue(&mut tx, &before, &after).await?;
+    tx.commit().await?;
+    activity
+        .log("gate-routing:egg.routing", json!({ "egg": id, "routing": routing, "queued": queued, "dequeued": dequeued }))
+        .await;
+    ApiResponse::new_serialized(json!({ "queued": queued, "dequeued": dequeued })).ok()
+}
+
+async fn set_server_routing(
+    state: GetState,
+    permissions: GetPermissionManager,
+    activity: GetAdminActivityLogger,
+    Path(id): Path<Uuid>,
+    shared::Payload(p): shared::Payload<RoutingPayload>,
+) -> ApiResponseResult {
+    permissions.has_admin_permission(MANAGE)?;
+    let routing = parse_routing(&p)?;
+    let mut tx = state.database.write().begin().await?;
+    let before = kinds::decisions(&mut tx, Some(&[id]), None).await?;
+    if before.is_empty() {
+        return Err(bad("server not found"));
+    }
+    match routing {
+        None => sqlx::query("DELETE FROM gate_server_routing WHERE server_uuid = $1").bind(id).execute(&mut *tx).await?,
+        Some(r) => sqlx::query(
+            "INSERT INTO gate_server_routing (server_uuid, routing) VALUES ($1, $2) \
+             ON CONFLICT (server_uuid) DO UPDATE SET routing = $2",
+        )
+        .bind(id)
+        .bind(r)
+        .execute(&mut *tx)
+        .await?,
+    };
+    let after = kinds::decisions(&mut tx, Some(&[id]), None).await?;
+    let (queued, dequeued) = kinds::requeue(&mut tx, &before, &after).await?;
+    tx.commit().await?;
+    activity.log("server:hostname-routing.update", json!({ "server": id, "routing": routing })).await;
+    ApiResponse::new_serialized(json!({ "routing": after.get(&id), "queued": queued, "dequeued": dequeued })).ok()
+}
+
 // ---- hostnames -----------------------------------------------------------
 
 async fn list_hostnames(state: GetState, permissions: GetPermissionManager, Query(q): Query<SearchQuery>) -> ApiResponseResult {
     permissions.has_admin_permission(READ)?;
     let search = q.search.filter(|s| !s.is_empty());
     let rows = db::hostnames(state.database.read(), q.server, search.as_deref()).await?;
+    let excluded = kinds::excluded(&mut *state.database.read().acquire().await?).await?;
     let live: BTreeSet<String> = reconciler::last_pass().and_then(|l| l.report).map(|r| r.live_hostnames).unwrap_or_default();
     let out: Vec<_> = rows
         .into_iter()
         .map(|h| {
             let is_live = live.contains(&h.hostname);
+            let server_excluded = excluded.contains(&h.server_uuid);
             let mut v = serde_json::to_value(h).unwrap_or_default();
             v["live"] = json!(is_live);
+            v["server_excluded"] = json!(server_excluded);
             v
         })
         .collect();
@@ -1044,9 +1167,11 @@ async fn list_pending(state: GetState, permissions: GetPermissionManager) -> Api
     permissions.has_admin_permission(READ)?;
     let db = state.database.read();
     let zone = db::zones(db).await?.into_iter().find(|z| z.is_default).map(|z| z.name);
+    let excluded = kinds::excluded(&mut *db.acquire().await?).await?;
     let out: Vec<_> = db::pending(db)
         .await?
         .into_iter()
+        .filter(|p| !excluded.contains(&p.server_uuid))
         .map(|p| {
             let would = zone.as_ref().map(|z| gate_routing_core::hostname::hostname_in_zone(&p.uuid_short, z));
             let mut v = serde_json::to_value(p).unwrap_or_default();

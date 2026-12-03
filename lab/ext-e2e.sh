@@ -109,6 +109,39 @@ check "generate from the pending queue" "$(api POST $A/pending/$NEWB/generate)" 
 check "generated name is <uuid_short>.<default zone>" "$(body GET "$A/hostnames?server=$NEWB")" '"hostname":"0a050000.play.example.com"'
 check "queue is empty" "$(body GET $A/pending)" "[]"
 
+echo "== server types (D16)"
+RUSTS=aa060000-0000-4000-8000-000000000045; BEDR=aa070000-0000-4000-8000-000000000046
+PAPER=00000000-0000-4000-8000-000000000003; RUSTE=00000000-0000-4000-8000-000000000006
+eggs=$(body GET $A/eggs)
+check "Paper egg detected as Java" "$(echo "$eggs" | jq -c '.[]|select(.name=="Paper").detected')" '"routing":"route","reason":"egg feature \"eula\""'
+check "Bedrock egg excluded" "$(echo "$eggs" | jq -c '.[]|select(.name=="Vanilla Bedrock").detected')" '"routing":"exclude","reason":"Bedrock edition'
+check "Rust egg excluded" "$(echo "$eggs" | jq -c '.[]|select(.name=="Rust").detected.routing')" '"exclude"'
+check "scratch did not queue rust-pvp or bedrock" "$(psql_panel "select count(*) from gate_pending_hostnames where server_uuid in ('$RUSTS','$BEDR')")" "0"
+r=$(api POST $A/hostnames "{\"server\":\"$RUSTS\",\"hostname\":\"rust.play.example.com\"}")
+check "assigning a hostname to a Rust server is refused" "$r" "HTTP 400"
+check "...saying why" "$r" "excluded from hostname routing (no sign of a Minecraft Java server"
+check "user API: Rust server is not routed" "$(body GET /api/client/servers/$RUSTS/gate-routing)" '"routed":false'
+check "admin server list carries the decision" "$(body GET "$A/servers?search=$BEDR" | jq -c '.[0].routing')" '"routing":"exclude","source":"detected"'
+r=$(body PUT $A/servers/$RUSTS/routing '{"routing":"route"}')
+check "server override to route queues it (no deadline)" "$r" '"queued":1'
+check "...it shows in the pending queue" "$(body GET $A/pending | jq -r '.[].server_name')" "rust-pvp"
+check "...and can be assigned now" "$(api POST $A/hostnames "{\"server\":\"$RUSTS\",\"hostname\":\"rust.play.example.com\"}")" "HTTP 200"
+RH=$(body GET "$A/hostnames?server=$RUSTS" | jqr '.[0].uuid')
+r=$(body PUT $A/servers/$RUSTS/routing '{"routing":null}')
+check "back to automatic: excluded again" "$(echo "$r" | jq -c .routing)" '"routing":"exclude"'
+check "...its hostname stays, flagged" "$(body GET "$A/hostnames?server=$RUSTS" | jq -c '.[0]|{hostname,server_excluded}')" '{"hostname":"rust.play.example.com","server_excluded":true}'
+api DELETE $A/hostnames/$RH >/dev/null
+r=$(body PUT $A/eggs/$RUSTE/routing '{"routing":"route"}')
+check "egg override routes every server on the egg" "$r" '"queued":1'
+r=$(body PUT $A/eggs/$RUSTE/routing '{"routing":"auto"}')
+check "...and back to automatic dequeues them" "$r" '"dequeued":1'
+check "unknown routing value refused" "$(api PUT $A/eggs/$RUSTE/routing '{"routing":"maybe"}')" "HTTP 400"
+r=$(api PATCH /api/admin/servers/$BEDR "{\"egg_uuid\":\"$PAPER\"}")
+check "changing bedrock's egg to Paper (panel API)" "$r" "HTTP 200"
+check "...queues it for a hostname" "$(body GET $A/pending | jq -r '.[].server_name')" "bedrock"
+api PATCH /api/admin/servers/$BEDR '{"egg_uuid":"00000000-0000-4000-8000-000000000005"}' >/dev/null
+check "...and changing it back dequeues it" "$(body GET $A/pending)" "[]"
+
 echo "== observe mode writes nothing"
 s=$(body POST $A/sync)
 check "observe gateways are only compared" "$s" '"action":"observe: differs (not applied)"'

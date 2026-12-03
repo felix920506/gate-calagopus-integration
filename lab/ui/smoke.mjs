@@ -41,6 +41,7 @@ await shot('02-overview-preview', ['Next pass (preview, nothing applied)']);
 
 const tabs = [
   ['Hostnames', '03-hostnames', ['Waiting for an admin', 'Assign a hostname', 'survival.play.example.com']],
+  ['Server types', '03b-server-types', ['Vanilla Bedrock', 'Bedrock edition', 'egg feature "eula"', 'Automatic']],
   ['Gateways', '04-gateways', ['gw-fra-a']],
   ['Topology', '05-topology', ['edge-eu.play.example.com']],
   ['Import', '06-import', []],
@@ -69,6 +70,11 @@ if (SHORT) {
   await page.goto(`${PANEL}/server/${SHORT}/hostnames`);
   await shot('10-user-server-hostnames', ['survival.play.example.com']);
 }
+// a Rust server (D16): excluded on its admin tab, and the user page says why
+await page.goto(`${PANEL}/admin/servers/aa060000-0000-4000-8000-000000000045/hostnames`);
+await shot('11-admin-excluded-server', ['Hostname routing', 'excluded', 'no sign of a Minecraft Java server']);
+await page.goto(`${PANEL}/server/0a060000/hostnames`);
+await shot('12-user-excluded-server', ['not reached through a hostname']);
 
 await browser.close();
 if (problems.length) {

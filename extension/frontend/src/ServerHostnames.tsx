@@ -21,10 +21,16 @@ export default function ServerHostnames() {
     <ServerContentContainer title='Hostnames'>
       <Stack>
         {error && <Alert color='red'>{error}</Alert>}
+        {data && !data.routed && data.hostnames.length === 0 && (
+          <Alert color='gray'>
+            This server is not reached through a hostname. Players connect with the address and port on the Network
+            page.
+          </Alert>
+        )}
         {data?.pending && (
           <Alert color='blue'>An admin has not assigned a hostname to this server yet.</Alert>
         )}
-        {data && (
+        {data && (data.routed || data.hostnames.length > 0) && (
           <Paper withBorder p='md'>
             {data.hostnames.length === 0 ? (
               <Text size='sm'>This server has no hostname.</Text>

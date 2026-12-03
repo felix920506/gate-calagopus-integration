@@ -1,7 +1,8 @@
 //! Hostname assignment rules shared by the admin API, the pending queue and
 //! import: normalization, the per-server limit, zone/target resolution.
 
-use crate::db;
+use crate::{db, kinds};
+use gate_routing_core::kind::Routing;
 use gate_routing_core::hostname::{hostname_in_zone, normalize_hostname, resolve_zone};
 use gate_routing_core::model::{RouteOverrides, Zone};
 use shared::response::DisplayError;
@@ -39,6 +40,11 @@ async fn zones_model(db: &PgPool) -> Result<(Vec<db::ZoneRow>, Vec<Zone>), anyho
 /// Validates and inserts a hostname; clears the server's pending entry.
 pub async fn create(db: &PgPool, reserved: &[String], new: NewHostname) -> Result<Uuid, anyhow::Error> {
     let hostname = normalize_hostname(&new.hostname, reserved).map_err(|e| bad(e.to_string()))?;
+    if let Some(d) = kinds::decision(&mut *db.acquire().await?, new.server).await?
+        && d.routing == Routing::Exclude
+    {
+        return Err(bad(kinds::refusal(&d)));
+    }
     // An edge target's own name is operator-managed (A/AAAA to the gateways).
     let is_target: Option<(i64,)> = sqlx::query_as("SELECT 1::bigint FROM gate_edge_targets WHERE name = $1")
         .bind(&hostname)
@@ -162,8 +168,13 @@ pub async fn expire_pending(db: &PgPool, reserved: &[String]) -> Result<Vec<Stri
     )
     .fetch_all(db)
     .await?;
+    if due.is_empty() {
+        return Ok(vec![]);
+    }
+    // excluded servers (D16) stay in the queue, hidden, until routed again
+    let excluded = kinds::excluded(&mut *db.acquire().await?).await?;
     let mut errors = Vec::new();
-    for (server,) in due {
+    for (server,) in due.into_iter().filter(|(s,)| !excluded.contains(s)) {
         if let Err(e) = generate(db, reserved, server).await {
             if e.to_string().contains("no longer waiting") {
                 continue; // an admin assigned one in the meantime
@@ -181,14 +192,18 @@ pub async fn expire_pending(db: &PgPool, reserved: &[String]) -> Result<Vec<Stri
 }
 
 /// D10 "start from scratch": every server without a hostname waits for an
-/// admin (no deadline, so nothing is generated automatically).
+/// admin (no deadline, so nothing is generated automatically). Servers that
+/// are not Minecraft Java are left out (D16).
 pub async fn queue_unassigned(db: &PgPool) -> Result<u64, anyhow::Error> {
+    let excluded: Vec<Uuid> = kinds::excluded(&mut *db.acquire().await?).await?.into_iter().collect();
     let r = sqlx::query(
         "INSERT INTO gate_pending_hostnames (server_uuid, deadline, note) \
          SELECT s.uuid, NULL, 'existing server' FROM servers s \
          WHERE NOT EXISTS (SELECT 1 FROM gate_hostnames h WHERE h.server_uuid = s.uuid) \
+         AND s.uuid <> ALL($1) \
          ON CONFLICT (server_uuid) DO NOTHING",
     )
+    .bind(&excluded)
     .execute(db)
     .await?;
     Ok(r.rows_affected())

@@ -22,6 +22,7 @@
 | D13 | Imported hostnames that use **A/AAAA records are converted to a CNAME** to their edge target. |
 | D14 | **Gateways may only forward to `proxy`-mode gateways.** A link into a `direct` gateway is rejected, because every player would then appear to come from the upstream gateway's IP. So `direct` gateways are ingress-only and `proxy` gateways are inner-only, and every gateway-to-gateway hop carries the client IP in a PROXY header. |
 | D15 | **Control channels:** the panel reaches each gateway's API over a **tailnet** (Tailscale or Headscale) by default, with an optional **HTTPS fallback** (a Cloudflare Tunnel behind Access, or a public port). The fallback is used only when the primary cannot be reached. Gate's API always sits behind Caddy on the gateway, which checks a bearer token on every channel. See §19. |
+| D16 | **Only Minecraft Java servers get hostnames.** Each egg is classified automatically from what the panel stores about it, and admins can override the result per egg and per server. Excluded servers are not queued, never get a generated hostname, and cannot be assigned one. Hostnames they already have keep routing and are flagged. See §20. |
 
 ## 1. Scope
 
@@ -43,6 +44,7 @@
 - Self-service hostnames for users.
 - Importing from other proxies (Velocity, BungeeCord, TCPShield configs).
 - PROXY protocol to *backend Minecraft servers* (§12). PROXY protocol *between gateways* **is** in scope (§5.4).
+- Bedrock edition and other games: Gate Lite routes the Java handshake over TCP only. Such servers are recognized and left out (D16). Bedrock players can still reach a Java server through a Geyser plugin on its own UDP port.
 
 ## 2. Concepts
 
@@ -204,6 +206,8 @@ Gateways fall into two roles:
 3. **Generation:** when the deadline passes, a cron task generates **`<uuid_short>.<default_zone>`** on the default zone's edge target. If that fails validation (the node is unreachable from that target's ingress gateways), the server stays pending and is flagged.
 
 Pending rows created by setup or import (§4) have `deadline = NULL` and **never auto-generate**.
+
+None of this applies to servers that are not Minecraft Java (D16, §20): they are not queued, and generation and assignment refuse them.
 
 ### 6.2 Admin operations
 
@@ -665,3 +669,44 @@ On the Tokyo VPS, with the lab panel and the real `whyment.ai` zone:
 | F37 | `flush ruleset` in a host firewall file removes Tailscale's and Docker's tables until they restart. | The template replaces only its own table (`table inet gate; delete table inet gate`). |
 | F38 | Lab only: a reverse SSH tunnel whose client died left a server-side session holding the forwarded ports, so every reconnect failed with "remote port forwarding failed". | `ClientAliveInterval`/`ClientAliveCountMax` on the VPS's sshd. Another reason to carry hops on an overlay (F33). |
 
+## 20. Servers that are not Minecraft Java (2026-12-03)
+
+A Calagopus panel hosts whatever its eggs describe: Bedrock servers, Rust, Terraria, Discord bots, databases. Gate Lite reads the Minecraft Java handshake over TCP, so a hostname on any of those servers can never work. Before D16, every new server entered the pending queue, and with a grace period set, each one got a generated hostname and a DNS record.
+
+### Detection
+
+`gate_routing_core::kind::detect` classifies each egg from columns the panel already has. The first matching rule wins:
+
+| # | Signal | Result |
+|---|---|---|
+| 1 | Nest or egg name contains a Bedrock name (`bedrock`, `pocketmine`, `nukkit`, `geyser`, `bds`, `endstone`, `liteloader`, `levilamina`, `dragonfly`) | excluded. This rule runs first, because Nukkit and Geyser standalone run on Java images. |
+| 2 | `features` contains `eula` or `java_version`, which the Pterodactyl and Pelican Minecraft eggs carry and which drive the panel's own EULA and Java-version prompts | routed |
+| 3 | `config_startup.done` contains `For help, type`, the vanilla, Paper and Forge "server ready" line | routed |
+| 4 | Egg name contains a Java server or proxy name (Paper, Spigot, Purpur, Folia, Fabric, Forge, NeoForge, Quilt, Velocity, BungeeCord, Waterfall, …) | routed |
+| 5 | A Java image (`java`, `temurin`, `graalvm`, …), or a `-jar` startup command, in a nest named Minecraft | routed |
+| 6 | Anything else | excluded: "no sign of a Minecraft Java server in the egg" |
+
+Java proxies count as Java: Gate can forward to a Velocity or BungeeCord server like any other backend.
+
+**Why the default excludes:** a Java egg that is missed only means its servers wait until an admin overrides the egg, which is one click on the Server types tab. A game server that was wrongly routed would get a generated hostname and a DNS record that can never work. Short names (`bds`, `leaf`, `ftb`) match whole words only.
+
+### Overrides and effects
+
+- **Precedence:** a server override (`gate_server_routing`) wins over an egg override (`gate_egg_routing`), which wins over detection. Each is `route` or `exclude`, and no row means automatic.
+- **Effects of exclusion:**
+  - new servers are not queued;
+  - "start from scratch", and the queueing step after an import, skip them (hostnames an import finds are kept, like any existing hostname);
+  - `expire_pending` never generates a hostname for them;
+  - `POST hostnames` and `pending/{id}/generate` refuse them, giving the reason;
+  - the user page says players use the address and port.
+- **Existing hostnames stay:** they were set by an admin or an import, so excluding a server does not delete routes or DNS records. They are flagged ("server excluded") on the admin pages instead.
+- **Changes:** when an admin changes an override, or a server's egg is changed (the panel's `UpdateServerOptions.egg_uuid`, handled in the update hook in the same transaction), the affected servers are re-decided:
+  - a server that became excluded leaves the pending queue;
+  - a server that became routed and has no hostname joins it with no deadline, so nothing is generated without an admin.
+
+  Edits to an egg's own fields (features, images) are not hooked. The pending list and generation re-check every server's kind, so a stale queue entry is hidden rather than acted on.
+
+### Tested
+
+- `kind` unit tests (4): Pterodactyl-style Paper, Velocity, custom and `-jar` eggs; Bedrock names winning over Java signals (PowerNukkitX on a Java image); Rust and a Java bot outside the Minecraft nest; override precedence.
+- `lab/ext-e2e.sh`, section "server types (D16)": the seed now has realistic Paper egg data, plus a Vanilla Bedrock and a Rust egg with a server each. The checks cover detection, the queue, refusal, the user flag, both overrides, the flag on a kept hostname, and an egg change through the panel's own `PATCH /api/admin/servers/{id}`.

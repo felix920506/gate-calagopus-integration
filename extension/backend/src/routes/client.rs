@@ -1,7 +1,7 @@
 //! `GET /api/client/servers/{server}/gate-routing`: the server's hostnames,
 //! read-only for users (D5: renaming involves DNS, so only admins change them).
 
-use crate::{db, reconciler};
+use crate::{db, kinds, reconciler};
 use serde::Serialize;
 use shared::{
     models::{server::GetServer, user::GetPermissionManager, BaseModel},
@@ -25,6 +25,9 @@ struct Response {
     hostnames: Vec<ApiHostname>,
     /// Waiting for an admin to assign a hostname.
     pending: bool,
+    /// False when the server is not routed by hostname (not Minecraft Java,
+    /// or excluded by an admin): players use the allocation's address.
+    routed: bool,
     limit: i32,
 }
 
@@ -47,12 +50,15 @@ pub async fn route(state: GetState, permissions: GetPermissionManager, server: G
         .bind(server.uuid)
         .fetch_optional(db)
         .await?;
+    let routed = kinds::decision(&mut *db.acquire().await?, server.uuid)
+        .await?
+        .is_none_or(|d| d.routing == gate_routing_core::kind::Routing::Route);
     let limit = server
         .parse_model_extension::<crate::model::ServerExtension>()
         .map(|e| e.gate_hostname_limit)
         .unwrap_or(1);
 
-    ApiResponse::new_serialized(Response { hostnames, pending: pending.is_some(), limit }).ok()
+    ApiResponse::new_serialized(Response { hostnames, pending: pending.is_some() && routed, routed, limit }).ok()
 }
 
 pub fn router(state: &State) -> OpenApiRouter<State> {

@@ -8,6 +8,7 @@ pub mod gateconfig;
 pub mod graph;
 pub mod hostname;
 pub mod import;
+pub mod kind;
 pub mod model;
 pub mod render;
 pub mod route;

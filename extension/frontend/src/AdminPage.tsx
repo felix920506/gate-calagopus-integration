@@ -18,6 +18,7 @@ import {
 } from '@mantine/core';
 import { useEffect, useState } from 'react';
 import { api, type Json } from './api.ts';
+import ServerTypes from './ServerTypes.tsx';
 import { LoadError, Section, stateColor, useAction, useLoad, when } from './ui.tsx';
 
 // ---- overview --------------------------------------------------------------
@@ -371,6 +372,11 @@ function Hostnames() {
                 </Table.Td>
                 <Table.Td>
                   <Badge miw='max-content' color={h.live ? 'green' : 'yellow'}>{h.live ? 'live' : 'not live'}</Badge>
+                  {h.server_excluded && (
+                    <Badge miw='max-content' color='orange' ml='xs' title='The server is excluded from hostname routing'>
+                      server excluded
+                    </Badge>
+                  )}
                 </Table.Td>
                 <Table.Td>
                   <Badge miw='max-content' color={stateColor[h.dns_state] ?? 'gray'}>{h.dns_state}</Badge>
@@ -437,7 +443,10 @@ function AssignHostname({
           label='Server'
           searchable
           w={260}
-          data={(servers.data ?? []).map((s: Json) => ({ value: s.uuid, label: `${s.name} (${s.uuid_short})` }))}
+          data={(servers.data ?? []).map((s: Json) => ({
+            value: s.uuid,
+            label: `${s.name} (${s.uuid_short})${s.routing?.routing === 'exclude' ? ', excluded' : ''}`,
+          }))}
           value={server?.uuid ?? null}
           onSearchChange={setQuery}
           onChange={(v) => setServer(v ? { uuid: v } : null)}
@@ -472,7 +481,7 @@ function AssignHostname({
         />
         <Button
           loading={action.busy}
-          disabled={!server || !hostname}
+          disabled={!server || !hostname || selected?.routing?.routing === 'exclude'}
           onClick={() =>
             action
               .run(
@@ -497,6 +506,12 @@ function AssignHostname({
           Assign
         </Button>
       </Group>
+      {selected?.routing?.routing === 'exclude' && (
+        <Text size='sm' c='dimmed'>
+          {selected.name} is excluded from hostname routing ({selected.routing.reason}). Change it on the Server types
+          tab or the server's Hostnames tab.
+        </Text>
+      )}
       {selected && (
         <Group align='end'>
           <Text size='sm'>
@@ -1365,6 +1380,7 @@ export default function AdminPage() {
       <Tabs.List mb='md'>
         <Tabs.Tab value='overview'>Overview</Tabs.Tab>
         <Tabs.Tab value='hostnames'>Hostnames</Tabs.Tab>
+        <Tabs.Tab value='types'>Server types</Tabs.Tab>
         <Tabs.Tab value='gateways'>Gateways</Tabs.Tab>
         <Tabs.Tab value='topology'>Topology</Tabs.Tab>
         <Tabs.Tab value='import'>Import</Tabs.Tab>
@@ -1375,6 +1391,9 @@ export default function AdminPage() {
       </Tabs.Panel>
       <Tabs.Panel value='hostnames'>
         <Hostnames />
+      </Tabs.Panel>
+      <Tabs.Panel value='types'>
+        <ServerTypes />
       </Tabs.Panel>
       <Tabs.Panel value='gateways'>
         <Gateways />

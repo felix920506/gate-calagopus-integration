@@ -1,6 +1,7 @@
 import { Alert, Badge, Button, Group, NumberInput, Select, Stack, Table, Text, TextInput } from '@mantine/core';
 import { useState } from 'react';
 import { api, type Json } from './api.ts';
+import { ServerRouting } from './ServerTypes.tsx';
 import { LoadError, Section, stateColor, useAction, useLoad, when } from './ui.tsx';
 
 // "Hostnames" tab on the admin's server page: assign right after creating a
@@ -23,12 +24,14 @@ export default function AdminServerHostnames({ server }: { server: { uuid: strin
     pending.reload();
   };
   const full = s && s.hostnames >= s.hostname_limit;
+  const excluded = s?.routing?.routing === 'exclude';
 
   return (
     <Stack>
       <LoadError error={info.error ?? hostnames.error} />
       {action.feedback}
-      {waiting && (
+      {s && <ServerRouting server={server.uuid} info={s} onChange={reload} />}
+      {waiting && !excluded && (
         <Alert color='yellow' title='Waiting for a hostname'>
           <Stack gap='xs'>
             <Text size='sm'>
@@ -143,6 +146,11 @@ export default function AdminServerHostnames({ server }: { server: { uuid: strin
       </Section>
 
       <Section title='Assign a hostname'>
+        {excluded && (
+          <Text size='sm' c='dimmed'>
+            This server is excluded from hostname routing. Set its routing to Route to assign one.
+          </Text>
+        )}
         {full && (
           <Text size='sm' c='dimmed'>
             The server is at its hostname limit; raise the limit or remove a hostname first.
@@ -179,7 +187,7 @@ export default function AdminServerHostnames({ server }: { server: { uuid: strin
           />
           <Button
             loading={action.busy}
-            disabled={!hostname || full}
+            disabled={!hostname || full || excluded}
             onClick={() =>
               action
                 .run(
