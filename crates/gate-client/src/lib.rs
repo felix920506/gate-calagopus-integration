@@ -13,8 +13,13 @@ const SERVICE: &str = "minekube.gate.v1.GateService";
 pub enum GateError {
     #[error("transport: {0}")]
     Transport(#[from] reqwest::Error),
-    #[error("unauthorized (HTTP {0}); check the gateway API token")]
+    /// The API front (e.g. Caddy) refuses a wrong token and a disallowed
+    /// source address alike.
+    #[error("unauthorized (HTTP {0}); check the gateway API token, and that the API front allows the panel's IP")]
     Unauthorized(u16),
+    /// A reverse proxy in front of the API answered, but Gate behind it did not.
+    #[error("the API front answered HTTP {0} but Gate behind it is not responding; is Gate running on the gateway host?")]
+    GateDown(u16),
     /// `if_match` did not match the current version (someone else wrote).
     #[error("config version changed concurrently")]
     StaleVersion,
@@ -126,6 +131,7 @@ impl GateClient {
                 "unauthenticated" | "permission_denied" => GateError::Unauthorized(status),
                 _ => GateError::Rpc { code: e.code, message: e.message },
             }),
+            Err(_) if matches!(status, 502..=504) => Err(GateError::GateDown(status)),
             Err(_) => Err(GateError::Unexpected { status, body }),
         }
     }

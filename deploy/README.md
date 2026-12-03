@@ -24,6 +24,7 @@ For each gateway host, copy [`gate/`](gate/) and:
 1. **Choose the role.**
    - `ingress.yml` for gateways players connect to. Your edge DNS records point at these.
    - `inner.yml` for gateways behind other gateways. They take only PROXY-protocol connections, and their `proxyProtocolTrustedProxies` must list the egress IPs of every gateway that links to them.
+     - Gate does not hot-reload this list: a change needs a restart of the inner gateway, which drops the players connected through it. List future upstreams ahead of time (a CIDR covering your ingress hosts), or restart inner gateways one at a time while the other carries new connections. Re-probe them in the panel afterwards.
    - Copy the one you chose to `gate/config.yml`.
 2. **Configure the API front.**
    - Fill in `.env` from `env.example`: the API hostname, a random token (`openssl rand -hex 32`), and the panel's IPs.
@@ -132,7 +133,7 @@ A pass costs one record listing per zone, plus one lookup for each hostname that
 - **Changes the panel doesn't announce:** node, allocation and primary-allocation changes made outside a server update are picked up by the periodic pass, not instantly.
 - **Testing:**
   - Real Cloudflare has been exercised with `lab/demo.sh` against a test zone: zone lookup, tagged DNS-only CNAMEs, create, delete, retarget and conflicts. Start the trial on a subdomain anyway.
-  - Gate APIs over real TLS are untested; the lab's Caddy uses plain HTTP.
+  - The kit has run on a real VPS, as an ingress gateway in another region linked to inner gateways: Let's Encrypt for the API, the token and IP allowlist, the firewall, restarts, and a public player's IP kept across the hop.
 - **Hostname rename:** remove the hostname and add the new one.
 
 ## Server transfers

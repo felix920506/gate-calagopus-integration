@@ -555,5 +555,14 @@ An independent review of the extension and the sync pass, plus a browser run of 
 | F26 | Import kept servers in the pending queue, and generation ran before setup was finished. | Imported servers leave the queue; generation waits for `setup_state = done`. |
 | F27 | The frontend can add a route to the admin server page (`pages.admin.servers.view.subNavigation`), but there is no slot for a field in the create-server form that would reach the create hook. | Hostnames are assigned on the new **Hostnames** tab of the admin server page; a new server waits in the queue meanwhile. |
 
+Later in the trial preparation:
+
+| # | Finding | Resolution |
+|---|---|---|
+| F28 | Transfers: the panel moves the server and its primary allocation, deletes the source allocations and emits `TransferCompleted`. Routes follow within a second; a stale allocation pin falls back to the primary; a move out of the edge target's reach leaves the hostname unroutable (routes removed, record kept) until it is retargeted. | Documented in the runbook ("Server transfers"); `lab/transfer-check.sh` (19 checks) drives the panel's real completion endpoints. |
+| F29 | Gate rejects a hot reload of `proxyProtocolTrustedProxies` ("unsupported"): adding an upstream to an inner gateway needs its restart, which drops its connected players. | Runbook: plan the list ahead (CIDR) or restart inner gateways one at a time. |
+| F30 | Behind Caddy, a stopped Gate shows as an empty "HTTP 502", and a disallowed source IP as a token error. | Clearer messages for 502–504 from the API front and for 401. |
+| F31 | Real deployment: a Tokyo VPS running `deploy/gate` as an ingress, linked to the lab's inner gateways through a reverse tunnel, with a real Cloudflare zone. TLS, the token and IP allowlist, persistence across restarts and the player's public IP across the hop all worked; a downed gateway kept its last routes and recovered by itself. | — |
+
 Tests: core 26 unit tests; `lab/ext-e2e.sh` 82 checks; `lab/e2e.sh` 32; `lab/ui-smoke.sh` drives every page in Chromium, including an assignment through the server tab.
 

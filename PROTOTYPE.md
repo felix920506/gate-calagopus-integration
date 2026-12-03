@@ -141,4 +141,4 @@ See [`deploy/README.md`](deploy/README.md) for running a trial, and its "Known l
 - **Path inspector and graph view** (§7.5).
 - **Hostname rename:** remove and add instead.
 - **Node and allocation changes** are picked up by the interval pass.
-- **Untested externally:** real TLS in front of the Gate APIs. Real Cloudflare has been exercised through `lab/demo.sh` with `DEMO_CF_ZONE`.
+- **Externally tested:** a real Cloudflare zone (`lab/demo.sh` with `DEMO_CF_ZONE`), and a real VPS gateway with TLS (STUDY F31).
