@@ -1,0 +1,30 @@
+# Forwarders that make the lab reachable from another device for `lab/demo.sh`:
+# the panel, and the two ingress edges for a real Minecraft client.
+# DEMO_BIND picks the host address (default 127.0.0.1).
+#
+# Gateways see the forwarder's address as the player IP; the lab's own
+# `lab.sh ping` (from the player container) still shows the real path.
+name: gcp-demo
+
+x-fwd: &fwd
+  image: alpine/socat:1.8.0.3
+  restart: unless-stopped
+  networks: [mgmt, public]
+
+services:
+  panel:
+    <<: *fwd
+    command: ["TCP-LISTEN:18000,fork,reuseaddr", "TCP:10.50.0.3:8000"]
+    ports: ["${DEMO_BIND:-127.0.0.1}:18000:18000"]
+  edge-eu:   # gw-in-1: edge-eu.play.example.com
+    <<: *fwd
+    command: ["TCP-LISTEN:25565,fork,reuseaddr", "TCP:10.10.0.11:25565"]
+    ports: ["${DEMO_BIND:-127.0.0.1}:25565:25565"]
+  edge-ams:  # gw-in-3: edge-ams.play.example.com
+    <<: *fwd
+    command: ["TCP-LISTEN:25566,fork,reuseaddr", "TCP:10.10.0.13:25565"]
+    ports: ["${DEMO_BIND:-127.0.0.1}:25566:25566"]
+
+networks:
+  mgmt: { name: gcp-lab_mgmt, external: true }
+  public: { name: gcp-lab_public, external: true }
