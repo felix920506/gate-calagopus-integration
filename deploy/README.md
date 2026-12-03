@@ -131,7 +131,16 @@ A pass costs one record listing per zone, plus one lookup for each hostname that
 - **Server creation:** the create-server form has no hostname field. New servers wait in the pending queue, where the server's admin page shows them; assign there.
 - **Changes the panel doesn't announce:** node, allocation and primary-allocation changes made outside a server update are picked up by the periodic pass, not instantly.
 - **Testing:**
-  - Real Cloudflare has not been exercised; the lab uses a mock of the same endpoints.
+  - Real Cloudflare has been exercised with `lab/demo.sh` against a test zone: zone lookup, tagged DNS-only CNAMEs, create, delete, retarget and conflicts. Start the trial on a subdomain anyway.
   - Gate APIs over real TLS are untested; the lab's Caddy uses plain HTTP.
-  - Test both during the trial with a non-critical zone or subdomain first.
 - **Hostname rename:** remove the hostname and add the new one.
+
+## Server transfers
+
+When a transfer completes, Calagopus moves the server to the new node and its new primary allocation, and the extension re-routes its hostnames on the next pass: about a second later, because the panel announces the transfer. `lab/transfer-check.sh` runs this through the panel's real transfer-completion endpoint.
+
+- **During the transfer** players still reach the server on the source node. A failed transfer changes nothing.
+- **A pinned allocation** stays on the source node and is ignored after the move: the hostname follows the new primary allocation. Pin again if needed.
+- **A move to a node the hostname's edge target can't reach** (for example to another region) makes the hostname *unroutable*: its routes are removed and its DNS record is kept, and the Hostnames tab says which gateway can't reach which node. Change the hostname's edge target to one that reaches the new node, and the routes and CNAME follow. Check the target before moving a server between regions.
+- **Several panel processes:** if Wings reports the completion to a process other than the primary, the change waits for the periodic pass (30 s by default).
+- While a server is being transferred, the panel rejects user API calls for it, including the user's Hostnames page.

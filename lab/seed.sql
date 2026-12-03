@@ -56,7 +56,16 @@ INSERT INTO servers (uuid, uuid_short, node_uuid, owner_uuid, egg_uuid, name, me
   ('aa030000-0000-4000-8000-000000000042', x'0a030000'::int, '00000000-0000-4000-8000-000000000021', '00000000-0000-4000-8000-000000000001', '00000000-0000-4000-8000-000000000003', 'skyblock', 4096, 0, 10240, 200, '{}', 'java -jar server.jar', 'ghcr.io/example/paper'),
   ('aa040000-0000-4000-8000-000000000043', x'0a040000'::int, '00000000-0000-4000-8000-000000000022', '00000000-0000-4000-8000-000000000001', '00000000-0000-4000-8000-000000000003', 'broken',   4096, 0, 10240, 200, '{}', 'java -jar server.jar', 'ghcr.io/example/paper'),
   ('aa050000-0000-4000-8000-000000000044', x'0a050000'::int, '00000000-0000-4000-8000-000000000020', '00000000-0000-4000-8000-000000000001', '00000000-0000-4000-8000-000000000003', 'newbie',   4096, 0, 10240, 200, '{}', 'java -jar server.jar', 'ghcr.io/example/paper')
-ON CONFLICT (uuid) DO NOTHING;
+ON CONFLICT (uuid) DO UPDATE SET node_uuid = EXCLUDED.node_uuid;
+
+-- Undo transfers (lab/transfer-check.sh): back to the seeded node and
+-- allocations, and drop the extra node it creates.
+UPDATE servers SET allocation_uuid = NULL, destination_node_uuid = NULL, destination_allocation_uuid = NULL
+WHERE uuid::text LIKE 'aa0_0000-0000-4000-8000-%';
+DELETE FROM server_allocations
+WHERE server_uuid::text LIKE 'aa0_0000-0000-4000-8000-%' AND uuid::text NOT LIKE '5a000000-0000-4000-8000-0000000000__';
+DELETE FROM node_allocations WHERE node_uuid IN (SELECT uuid FROM nodes WHERE name = 'fra-2');
+DELETE FROM nodes WHERE name = 'fra-2';
 
 -- servers.allocation_uuid references server_allocations.uuid (not node_allocations)
 INSERT INTO server_allocations (uuid, server_uuid, allocation_uuid) VALUES
@@ -69,7 +78,7 @@ ON CONFLICT (allocation_uuid) DO NOTHING;
 
 UPDATE servers s SET allocation_uuid = sa.uuid
 FROM server_allocations sa
-WHERE sa.server_uuid = s.uuid AND s.allocation_uuid IS NULL
+WHERE sa.server_uuid = s.uuid AND s.allocation_uuid IS NULL AND sa.uuid::text LIKE '5a000000-%'
   AND s.uuid::text LIKE 'aa0_0000-0000-4000-8000-%';
 
 COMMIT;

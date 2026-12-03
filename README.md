@@ -94,7 +94,8 @@ All builds run in Docker, so no local Rust or Node toolchain is needed.
 | Open every page in Chromium and take screenshots (run after `ext-e2e`) | `lab/ui-smoke.sh` |
 | Run the gatectl end-to-end checks | `lab/e2e.sh` |
 | Fast extension compile loop | `scripts/ext-dev-build.sh` |
-| Click-through demo: a configured setup with demo accounts, exposed on `DEMO_BIND` for a browser and a Minecraft client | `DEMO_BIND=<ip> lab/demo.sh` |
+| Server transfers through the panel's real completion endpoint (run after `demo.sh`) | `lab/transfer-check.sh` |
+| Click-through demo: a configured setup with demo accounts, exposed on `DEMO_BIND` for a browser and a Minecraft client | `DEMO_BIND=<ip> lab/demo.sh` (add `DEMO_CF_TOKEN_FILE` and `DEMO_CF_ZONE` for a real Cloudflare zone) |
 
 The repository layout, the lab topology and what each test checks are in [`PROTOTYPE.md`](PROTOTYPE.md).
 
