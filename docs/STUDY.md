@@ -803,7 +803,7 @@ Some operators don't want the panel's API traffic to pass through Cloudflare at 
 
 ## 23. Outside review and real-node tests (2026-12-04)
 
-Two outside reviews (GPT 6.1 Sol and Grok 4.7, static, given the code but not this study's conclusions) and three new lab checks before a production trial.
+An outside review (GPT 6.1 Sol, static, given the code but not this study's conclusions; a second one by Grok 4.7 stopped early on a usage limit, with no findings) and two new lab checks before a production trial.
 
 ### Review findings and what changed
 
