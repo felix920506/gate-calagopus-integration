@@ -553,6 +553,7 @@ const emptyGateway = {
   access_client_id: '',
   access_client_secret: '',
   lan_certs: '',
+  fallback_enabled: true,
   upstream_address: '',
   egress_ips: '',
   reach_mode: 'none',
@@ -627,6 +628,7 @@ function Gateways() {
             access_client_id: g.access_client_id ?? '',
             access_client_secret: '',
             lan_certs: g.lan_certs ?? '',
+            fallback_enabled: g.fallback_enabled,
             upstream_address: g.upstream_address,
             egress_ips: g.egress_ips.join(', '),
             reach_mode: g.reach_mode,
@@ -697,9 +699,14 @@ function Gateways() {
                   {g.api_url}
                   {g.has_token ? ' (token set)' : ''}
                   {g.api_fallback_url && (
-                    <Text size='xs' c='dimmed'>
+                    <Text size='xs' c='dimmed' td={g.fallback_active ? undefined : 'line-through'}>
                       fallback {g.api_fallback_url}
                       {g.has_access_secret ? ' (Access token set)' : ''}
+                    </Text>
+                  )}
+                  {g.fallback_off_reason && (
+                    <Text size='xs' c='orange'>
+                      fallback not used: {g.fallback_off_reason}
                     </Text>
                   )}
                   {g.lan_fingerprints?.length > 0 && (
@@ -826,6 +833,12 @@ function Gateways() {
             />
           </Group>
           <LanCertificate form={form} setForm={setForm} />
+          <Switch
+            label='Use the fallback when the primary cannot be reached'
+            description='Turning it off keeps the fallback URL and Access credentials, but the panel never uses them.'
+            checked={form.fallback_enabled}
+            onChange={(e) => setForm({ ...form, fallback_enabled: e.currentTarget.checked })}
+          />
           <Group grow>
             <TextInput
               label='Fallback API URL'
@@ -1358,6 +1371,29 @@ function Settings() {
         />
       </Section>
       <LanClient />
+      <Section title='Fallback channels'>
+        <Text size='sm'>
+          Kinds of fallback the panel may use when a gateway's primary channel is down. A kind that is off is never used and
+          cannot be configured on a gateway; stored fallbacks of that kind are kept and work again when it is turned back
+          on. A fallback with a Cloudflare Access service token counts as a Cloudflare Tunnel.
+        </Text>
+        <Switch
+          label='Cloudflare Tunnel fallbacks'
+          description='Cloudflare decrypts this traffic, including the API token.'
+          checked={general.fallbacks?.cloudflare_tunnel ?? true}
+          onChange={(e) =>
+            setGeneral({ ...general, fallbacks: { ...general.fallbacks, cloudflare_tunnel: e.currentTarget.checked } })
+          }
+        />
+        <Switch
+          label='Public HTTPS fallbacks'
+          description='Needs an open port on the gateway, restricted to the panel by IP.'
+          checked={general.fallbacks?.public_https ?? true}
+          onChange={(e) =>
+            setGeneral({ ...general, fallbacks: { ...general.fallbacks, public_https: e.currentTarget.checked } })
+          }
+        />
+      </Section>
       <Section title='Hostnames and sync'>
         <NumberInput
           label='Minutes a new server waits for an admin before a hostname is generated'

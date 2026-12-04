@@ -58,6 +58,7 @@ pub fn last_pass() -> Option<LastPass> {
 /// whose token cannot be decrypted) is left out and shows up as unreachable.
 pub async fn gate_clients(state: &State, rows: &[db::GatewayRow]) -> BTreeMap<String, GateClient> {
     let mut out = BTreeMap::new();
+    let policy = settings::load(state).await.map(|(_, g)| g.fallbacks).unwrap_or_default();
     // the panel's TLS client certificate, if any gateway uses LAN TLS (D17)
     let identity = if rows.iter().any(|g| g.lan_certs.is_some()) {
         match crate::lan::identity(state).await {
@@ -75,7 +76,9 @@ pub async fn gate_clients(state: &State, rows: &[db::GatewayRow]) -> BTreeMap<St
         let Ok(access_secret) = decrypt(state, &g.name, "Access client secret", &g.access_client_secret_enc).await else {
             continue;
         };
-        let fallback = g.api_fallback_url.as_deref().filter(|u| !u.is_empty()).map(|u| {
+        // a fallback switched off here or in Settings is not used at all (D18)
+        let usable = policy.off_reason(g).is_none();
+        let fallback = g.api_fallback_url.as_deref().filter(|u| usable && !u.is_empty()).map(|u| {
             let ep = Endpoint::new(u);
             match (g.access_client_id.as_deref().filter(|i| !i.is_empty()), &access_secret) {
                 (Some(id), Some(secret)) => ep.cloudflare_access(id, secret),

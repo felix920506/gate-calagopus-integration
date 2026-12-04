@@ -27,18 +27,9 @@ http://:8444 {
 	respond "unauthorized" 401
 }
 
-# HTTPS fallback through a Cloudflare Tunnel: cloudflared on this host
-# connects here (loopback only). Cloudflare Access checks the panel's service
-# token at the edge, cloudflared checks the Access JWT again, and the token
-# is checked here.
-http://:8445 {
-	bind 127.0.0.1 ::1
-	@panel header Authorization "Bearer {$GATE_API_TOKEN}"
-	handle @panel {
-		reverse_proxy 127.0.0.1:8080
-	}
-	respond "unauthorized" 401
-}
-
-# HTTPS fallback on a public port instead: cp public-https.caddy enabled/
+# Optional channels, each off until its file is copied into enabled/ (D18):
+#   lan-https.caddy          LAN primary (mutual TLS)        :8446
+#   cloudflare-tunnel.caddy  Cloudflare Tunnel fallback      127.0.0.1:8445
+#   public-https.caddy       public HTTPS fallback           :8443
+# Remove a file and run `docker compose restart caddy` to turn it off again.
 import /etc/caddy/enabled/*.caddy

@@ -9,6 +9,20 @@ use sqlx::{PgPool, Row};
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
+pub const CLOUDFLARE_TUNNEL: &str = "cloudflare_tunnel";
+pub const PUBLIC_HTTPS: &str = "public_https";
+
+/// The kind of a configured fallback (D18): one with a Cloudflare Access
+/// service token is a Cloudflare Tunnel, any other is a public HTTPS port.
+pub fn fallback_kind(url: Option<&str>, access_client_id: Option<&str>) -> Option<&'static str> {
+    url.filter(|u| !u.trim().is_empty())?;
+    Some(if access_client_id.is_some_and(|i| !i.trim().is_empty()) { CLOUDFLARE_TUNNEL } else { PUBLIC_HTTPS })
+}
+
+pub fn kind_label(kind: &str) -> &'static str {
+    if kind == CLOUDFLARE_TUNNEL { "Cloudflare Tunnel" } else { "public HTTPS" }
+}
+
 /// A gateway row plus how to reach its API.
 #[derive(Debug, Clone, Serialize)]
 pub struct GatewayRow {
@@ -27,6 +41,10 @@ pub struct GatewayRow {
     pub has_access_secret: bool,
     /// The channel that answered in the last pass: `primary` or `fallback`.
     pub api_channel: Option<String>,
+    /// The admin's per-gateway switch (D18); the URL and secrets are kept.
+    pub fallback_enabled: bool,
+    /// `cloudflare_tunnel` or `public_https` when a fallback URL is set.
+    pub fallback_kind: Option<String>,
     /// LAN TLS (D17): the only certificate(s) accepted from the primary URL.
     pub lan_certs: Option<String>,
     pub lan_fingerprints: Vec<String>,
@@ -44,7 +62,7 @@ pub struct GatewayRow {
 
 pub async fn gateways(db: &PgPool) -> Result<Vec<GatewayRow>, sqlx::Error> {
     let rows = sqlx::query(
-        "SELECT uuid, name, api_url, api_token, api_fallback_url, access_client_id, access_client_secret, api_channel, lan_certs, \
+        "SELECT uuid, name, api_url, api_token, api_fallback_url, access_client_id, access_client_secret, api_channel, lan_certs, fallback_enabled, \
          upstream_address, egress_ips, reach_mode, mode, detected, known_hosts, last_sync_at, last_error \
          FROM gate_gateways ORDER BY name",
     )
@@ -70,6 +88,12 @@ pub async fn gateways(db: &PgPool) -> Result<Vec<GatewayRow>, sqlx::Error> {
             has_access_secret: access_secret.as_deref().is_some_and(|t| !t.is_empty()),
             access_client_secret_enc: access_secret,
             api_channel: r.try_get("api_channel")?,
+            fallback_enabled: r.try_get("fallback_enabled")?,
+            fallback_kind: fallback_kind(
+                r.try_get::<Option<String>, _>("api_fallback_url")?.as_deref(),
+                r.try_get::<Option<String>, _>("access_client_id")?.as_deref(),
+            )
+            .map(str::to_string),
             lan_fingerprints: lan_certs.as_deref().and_then(|p| gate_client::tls::fingerprints(p).ok()).unwrap_or_default(),
             lan_certs,
             upstream_address: r.try_get("upstream_address")?,

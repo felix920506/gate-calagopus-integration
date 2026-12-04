@@ -6,6 +6,7 @@
 # inner.yml as gate/config.yml, fill in .env (see env.example), then
 #   docker compose up -d                        tailnet (+ public HTTPS fallback)
 #   docker compose --profile tunnel up -d       tailnet + Cloudflare Tunnel fallback
+#                                               (also cp cloudflare-tunnel.caddy enabled/)
 services:
   gate:
     # Pinned: the panel integration was tested against this release.

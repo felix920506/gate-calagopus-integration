@@ -75,7 +75,7 @@ if [ "$CMD" = create ]; then
   printf 'API_FALLBACK_URL=https://%s\nACCESS_CLIENT_ID=%s\nACCESS_CLIENT_SECRET=%s\n' \
     "$HOST" "$(jq -r .client_id <<<"$ST")" "$(jq -r .client_secret <<<"$ST")" > "$OUT/panel.env"
   echo "created tunnel $TUNNEL ($TID), Access app and service token for https://$HOST"
-  echo "  $OUT/gateway.env -> append to the gateway's .env, then: docker compose --profile tunnel up -d"
+  echo "  $OUT/gateway.env -> append to the gateway's .env, then: cp cloudflare-tunnel.caddy enabled/ && docker compose --profile tunnel up -d"
   echo "  $OUT/panel.env   -> the gateway's Fallback API URL and Access client id/secret in the panel"
   echo "The service token expires in a year; renew it in Zero Trust -> Access -> Service auth."
 elif [ "$CMD" = delete ]; then
@@ -97,7 +97,7 @@ elif [ "$CMD" = delete ]; then
     cf DELETE "/accounts/$ACC/cfd_tunnel/$TID/connections" >/dev/null || true
     cf DELETE "/accounts/$ACC/cfd_tunnel/$TID" >/dev/null && echo "deleted tunnel $TUNNEL"
   fi
-  echo "stop cloudflared on the gateway (docker compose stop cloudflared) and clear its fallback in the panel"
+  echo "on the gateway: docker compose stop cloudflared && rm enabled/cloudflare-tunnel.caddy && docker compose restart caddy; clear its fallback in the panel"
 else
   usage
 fi

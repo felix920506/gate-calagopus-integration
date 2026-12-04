@@ -24,6 +24,7 @@
 | D15 | **Control channels:** the panel reaches each gateway's API over a **tailnet** (Tailscale or Headscale) by default, with an optional **HTTPS fallback** (a Cloudflare Tunnel behind Access, or a public port). The fallback is used only when the primary cannot be reached. Gate's API always sits behind Caddy on the gateway, which checks a bearer token on every channel. See §19. |
 | D16 | **Only Minecraft Java servers get hostnames.** Each egg is classified automatically from what the panel stores about it, and admins can override the result per egg and per server. Excluded servers are not queued, never get a generated hostname, and cannot be assigned one. Hostnames they already have keep routing and are flagged. See §20. |
 | D17 | **LAN control channel:** when the panel and a gateway share a private network, the primary channel may be HTTPS on the LAN with **self-signed certificates and no CA**. The panel pins the gateway's certificate(s), and the gateway's Caddy accepts only the panel's client certificate(s) (mutual TLS). Each trust list holds several certificates, so either side rotates without an outage. See §21. |
+| D18 | **Fallbacks can be switched off** panel-wide per kind (Cloudflare Tunnel, public HTTPS) and per gateway, keeping their configuration. On the gateway, every optional entry point (LAN, tunnel, public HTTPS) is a file in `enabled/`, so a gateway without a fallback exposes only its primary. See §22. |
 
 ## 1. Scope
 
@@ -771,3 +772,31 @@ A private CA would let either side trust "anything the CA signed". That adds a k
   - the staged panel rotation, including removing the old certificate from the gateway.
 
   The section leaves gw-in-1 on LAN TLS, so the rest of the run (managed mode, removals, import) also goes over it.
+
+## 22. Switching fallbacks off (2026-12-04)
+
+Some operators don't want the panel's API traffic to pass through Cloudflare at all, or don't want any public API port. D18 lets them switch fallbacks off without deleting what is configured.
+
+| Level | Where | Effect |
+|---|---|---|
+| Panel, per kind | Settings → Fallback channels (`general.fallbacks.cloudflare_tunnel`, `.public_https`) | A switched-off kind is never used. Saving a new fallback of that kind, or turning one back on for a gateway, is refused with the reason. Stored fallbacks of that kind are kept, and other gateway fields stay editable. |
+| Per gateway | gateway form, "Use the fallback" (`gate_gateways.fallback_enabled`) | That gateway's fallback is not used. Its URL and Access credentials are kept. |
+| Gateway host | `enabled/cloudflare-tunnel.caddy`, `enabled/public-https.caddy`, plus the `tunnel` compose profile for cloudflared | Without the file, the entry point does not exist: no listener on 127.0.0.1:8445 or :8443. |
+
+- **Kind:** a fallback with a Cloudflare Access service token counts as a Cloudflare Tunnel, and any other fallback counts as public HTTPS. `gate-api-tunnel.sh` always creates the Access token, so a tunnel set up with it is classified correctly.
+- **Status:** the Gateways tab strikes out an unused fallback and says why ("turned off for this gateway", or "… fallbacks are turned off in Settings").
+- **Errors:** a probe or pass then reports only the primary's error, as if no fallback were configured.
+- **Gateway layout:** the cloudflared entry point used to be part of the base Caddyfile. It is now `cloudflare-tunnel.caddy`, opt-in like `public-https.caddy` and `lan-https.caddy`. The base Caddyfile serves only the tailnet entry point.
+
+### Tested
+
+- `lab/ext-e2e.sh`, section "switching fallbacks off". It covers:
+  - the per-gateway switch, which leaves the probe with only the primary's error and keeps the URL;
+  - each Settings switch, with the reason shown on the row;
+  - saving and re-enabling refused while a kind is off, while other fields can still be edited;
+  - the Access-token classification.
+- **VPS gw-tyo:**
+  - moved to the new layout, with `cloudflare-tunnel.caddy` in `enabled/`;
+  - with the file removed, nothing listens on 8445 (curl exit 7); copied back, it answers again;
+  - the live fallback still carries a pass when the tailnet entry point is blocked;
+  - with the gateway's fallback switched off in the panel, that pass reports only the tailnet error.

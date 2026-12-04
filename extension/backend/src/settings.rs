@@ -26,6 +26,47 @@ pub struct GeneralSettings {
     pub setup_state: String,
     /// MOTDs, ping cache TTLs and reserved names used when rendering routes.
     pub render: RenderSettings,
+    /// Which kinds of fallback channel the panel may use (D18).
+    pub fallbacks: FallbackPolicy,
+}
+
+/// Panel-wide switches per fallback kind (D18). A switched-off kind is never
+/// used, and a gateway cannot be given a new fallback of that kind; stored
+/// configurations are kept, so switching it back on restores them.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FallbackPolicy {
+    /// A fallback with a Cloudflare Access service token: a Cloudflare Tunnel.
+    pub cloudflare_tunnel: bool,
+    /// A fallback without one: a public HTTPS port on the gateway.
+    pub public_https: bool,
+}
+
+impl Default for FallbackPolicy {
+    fn default() -> Self {
+        Self { cloudflare_tunnel: true, public_https: true }
+    }
+}
+
+impl FallbackPolicy {
+    pub fn allows(&self, kind: &str) -> bool {
+        match kind {
+            crate::db::CLOUDFLARE_TUNNEL => self.cloudflare_tunnel,
+            _ => self.public_https,
+        }
+    }
+
+    /// Why a gateway's configured fallback is not used, if it is not.
+    pub fn off_reason(&self, g: &crate::db::GatewayRow) -> Option<String> {
+        let kind = g.fallback_kind.as_deref()?;
+        if !g.fallback_enabled {
+            Some("turned off for this gateway".into())
+        } else if !self.allows(kind) {
+            Some(format!("{} fallbacks are turned off in Settings", crate::db::kind_label(kind)))
+        } else {
+            None
+        }
+    }
 }
 
 impl Default for GeneralSettings {
@@ -38,6 +79,7 @@ impl Default for GeneralSettings {
             removal_limit: 10,
             setup_state: "unconfigured".into(),
             render: RenderSettings::default(),
+            fallbacks: FallbackPolicy::default(),
         }
     }
 }

@@ -38,6 +38,10 @@ a primary channel and an optional fallback (STUDY D15, D17):
 - **Visibility:** the gateway shows **via fallback** in the Gateways tab, and the panel logs `primary API unreachable … used the fallback`. When both are down, the error names both.
 - **Without a fallback**, a gateway whose tailnet path is down keeps its last routes (see [Safety nets](#safety-nets)), which is enough for many setups. The fallback is for when routes must keep changing while the tailnet path is down: tailscaled stopped on the gateway, a network that blocks WireGuard and the relays, or a tailnet misconfiguration.
 - **Plain `http://`** is accepted only for tailnet, private and loopback addresses; the panel rejects it for public addresses.
+- **Turning fallbacks off** (STUDY D18):
+  - **Panel-wide, per kind:** Settings → Fallback channels has one switch for Cloudflare Tunnel fallbacks and one for public HTTPS. A fallback with an Access service token counts as a tunnel. A switched-off kind is never used and can't be configured, but stored fallbacks are kept for when it is switched back on.
+  - **Per gateway:** "Use the fallback" in the gateway's form. The URL and credentials are kept.
+  - **On the gateway:** remove `enabled/cloudflare-tunnel.caddy` or `enabled/public-https.caddy` and run `docker compose restart caddy`. For the tunnel, also `docker compose stop cloudflared`. The entry point then doesn't exist at all.
 
 ### LAN: self-signed TLS, trusted both ways
 
@@ -85,14 +89,15 @@ For each gateway host, copy [`gate/`](gate/) and:
 
      The gateway's certificate must name the address in the URL; give `init` every address or DNS name the panel might use.
 3. **Configure the API front.** Fill in `.env` from `env.example` with a random token (`openssl rand -hex 32`). Caddy ([`gate/Caddyfile`](gate/Caddyfile)) serves:
-   - `:8444` for the tailnet: tailnet source addresses only, plus the token;
-   - `:8446` for a LAN, from `lan-https.caddy` when enabled: mutual TLS, `LAN_PANEL_IPS`, plus the token;
-   - `127.0.0.1:8445` for cloudflared: the token;
-   - optionally the public HTTPS site from `public-https.caddy`.
+   - `:8444` for the tailnet: tailnet source addresses only, plus the token.
+   - Each optional entry point is a file you copy into `enabled/`; without it, nothing listens:
+     - `lan-https.caddy`: `:8446` for a LAN, with mutual TLS, `LAN_PANEL_IPS` and the token;
+     - `cloudflare-tunnel.caddy`: `127.0.0.1:8445` for cloudflared, with the token;
+     - `public-https.caddy`: `:8443`, public HTTPS with an IP allowlist and the token.
 
    Gate's API has no authentication of its own, so never expose port 8080.
 4. **Choose a fallback (optional).**
-   - **Cloudflare Tunnel:** run [`cloudflare/gate-api-tunnel.sh`](cloudflare/gate-api-tunnel.sh) `create <gateway> <hostname>` with a setup token (the script lists the permissions it needs). It creates the tunnel, the Access app and the panel's service token, and writes `gateway.env` (append it to the gateway's `.env`) and `panel.env` (for the panel). The hostname must be one label below the zone, such as `api-gw1.example.com`, because Cloudflare's free certificate covers only `*.example.com`. Start with `docker compose --profile tunnel up -d`. `delete <gateway>` removes it all again.
+   - **Cloudflare Tunnel:** run [`cloudflare/gate-api-tunnel.sh`](cloudflare/gate-api-tunnel.sh) `create <gateway> <hostname>` with a setup token (the script lists the permissions it needs). It creates the tunnel, the Access app and the panel's service token, and writes `gateway.env` (append it to the gateway's `.env`) and `panel.env` (for the panel). The hostname must be one label below the zone, such as `api-gw1.example.com`, because Cloudflare's free certificate covers only `*.example.com`. Then `cp cloudflare-tunnel.caddy enabled/` and start with `docker compose --profile tunnel up -d`. `delete <gateway>` removes it all again.
    - **Public HTTPS:** `mkdir -p enabled && cp public-https.caddy enabled/`, then set `API_HOSTNAME` and `PANEL_IPS` in `.env`.
 5. **Firewall the host.** Adapt `nftables.conf`. It replaces only its own table, so Tailscale's and Docker's rules stay; don't add `flush ruleset`.
    - The API port 8444 is open on `tailscale0` only; port 8446 only from the panel's LAN address, with the LAN channel; port 8443 only with the public fallback.

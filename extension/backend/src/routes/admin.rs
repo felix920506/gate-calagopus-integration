@@ -180,7 +180,41 @@ async fn put_settings(
 
 async fn list_gateways(state: GetState, permissions: GetPermissionManager) -> ApiResponseResult {
     permissions.has_admin_permission(READ)?;
-    ApiResponse::new_serialized(db::gateways(state.database.read()).await?).ok()
+    let policy = settings::load(&state).await?.1.fallbacks;
+    let out: Vec<_> = db::gateways(state.database.read())
+        .await?
+        .into_iter()
+        .map(|g| {
+            let off = policy.off_reason(&g);
+            let mut v = serde_json::to_value(&g).unwrap_or_default();
+            v["fallback_active"] = json!(g.fallback_kind.is_some() && off.is_none());
+            v["fallback_off_reason"] = json!(off);
+            v
+        })
+        .collect();
+    ApiResponse::new_serialized(out).ok()
+}
+
+/// Refuses saving a fallback whose kind is switched off in Settings (D18),
+/// when the payload sets or changes the fallback. Runs inside the write
+/// transaction, on the row as it will be stored.
+async fn check_fallback_policy(state: &State, tx: &mut sqlx::PgConnection, id: Uuid, p: &GatewayPayload) -> Result<(), ApiResponse> {
+    if p.api_fallback_url.is_none() && p.access_client_id.is_none() && p.fallback_enabled != Some(true) {
+        return Ok(());
+    }
+    let (url, access_id, enabled): (Option<String>, Option<String>, bool) =
+        sqlx::query_as("SELECT api_fallback_url, access_client_id, fallback_enabled FROM gate_gateways WHERE uuid = $1")
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await?;
+    let policy = settings::load(state).await?.1.fallbacks;
+    match db::fallback_kind(url.as_deref(), access_id.as_deref()) {
+        Some(kind) if enabled && !policy.allows(kind) => Err(bad(format!(
+            "{} fallbacks are turned off in Settings; turn them on there, or turn this gateway's fallback off",
+            db::kind_label(kind)
+        ))),
+        _ => Ok(()),
+    }
 }
 
 #[derive(Deserialize)]
@@ -197,6 +231,8 @@ struct GatewayPayload {
     /// LAN TLS (D17): PEM certificate(s) to accept from the primary URL.
     /// `None` keeps them, `""` clears them (back to tailnet/public trust).
     lan_certs: Option<String>,
+    /// Use the fallback (D18). `None` keeps the current switch.
+    fallback_enabled: Option<bool>,
     upstream_address: Option<String>,
     egress_ips: Option<Vec<String>>,
     reach_mode: Option<String>,
@@ -404,8 +440,8 @@ async fn create_gateway(
     let mut tx = state.database.write().begin().await?;
     let (id,): (Uuid,) = sqlx::query_as(
         "INSERT INTO gate_gateways (name, api_url, api_token, upstream_address, egress_ips, reach_mode, \
-         api_fallback_url, access_client_id, access_client_secret, lan_certs) \
-         VALUES ($1, $2, $3, $4, $5, $6, NULLIF($7, ''), NULLIF($8, ''), $9, $10) RETURNING uuid",
+         api_fallback_url, access_client_id, access_client_secret, lan_certs, fallback_enabled) \
+         VALUES ($1, $2, $3, $4, $5, $6, NULLIF($7, ''), NULLIF($8, ''), $9, $10, $11) RETURNING uuid",
     )
     .bind(name)
     .bind(api_url)
@@ -417,9 +453,11 @@ async fn create_gateway(
     .bind(p.access_client_id.as_deref().map(str::trim))
     .bind(access_secret)
     .bind(&lan_certs)
+    .bind(p.fallback_enabled.unwrap_or(true))
     .fetch_one(&mut *tx)
     .await
     .map_err(map_unique)?;
+    check_fallback_policy(&state, &mut tx, id, &p).await?;
     write_reach(&mut tx, id, &p).await?;
     tx.commit().await?;
     activity
@@ -492,7 +530,8 @@ async fn update_gateway(
          access_client_id = CASE WHEN $10::text IS NULL THEN access_client_id ELSE NULLIF($10, '') END, \
          access_client_secret = CASE WHEN $11 THEN $12 ELSE access_client_secret END, \
          api_channel = CASE WHEN $3::text IS NULL AND $9::text IS NULL THEN api_channel END, \
-         lan_certs = CASE WHEN $13 THEN $14 ELSE lan_certs END \
+         lan_certs = CASE WHEN $13 THEN $14 ELSE lan_certs END, \
+         fallback_enabled = COALESCE($15, fallback_enabled) \
          WHERE uuid = $1",
     )
     .bind(id)
@@ -509,12 +548,14 @@ async fn update_gateway(
     .bind(access_secret.clone().flatten())
     .bind(lan_certs.is_some())
     .bind(lan_certs.clone().flatten())
+    .bind(p.fallback_enabled)
     .execute(&mut *tx)
     .await
     .map_err(map_unique)?;
     if r.rows_affected() == 0 {
         return Err(bad("gateway not found").with_status(axum::http::StatusCode::NOT_FOUND));
     }
+    check_fallback_policy(&state, &mut tx, id, &p).await?;
     write_reach(&mut tx, id, &p).await?;
     tx.commit().await?;
     activity
@@ -523,6 +564,7 @@ async fn update_gateway(
             json!({
                 "uuid": id, "token_changed": token.is_some(), "api_url": p.api_url,
                 "api_fallback_url": p.api_fallback_url, "access_secret_changed": access_secret.is_some(),
+                "fallback_enabled": p.fallback_enabled,
                 "lan_fingerprints": lan_certs.as_ref().map(|c| c.as_deref().and_then(|c| gate_client::tls::fingerprints(c).ok()))
             }),
         )

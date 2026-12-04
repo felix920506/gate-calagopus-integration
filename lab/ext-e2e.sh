@@ -261,6 +261,37 @@ p=$(body POST $A/gateways/$IN2/probe)
 check "back on the primary once it answers" "$(echo "$p" | jq -c '{ok,channel}')" '{"ok":true,"channel":"primary"}'
 check "...with the fallback cleared" "$(body GET $A/gateways | jq -r '.[]|select(.name=="gw-in-2").api_fallback_url')" "null"
 
+echo "== switching fallbacks off (D18)"
+fb() { jq -nc --argjson c "$1" --argjson p "$2" --argjson g "$gen" '$g + {fallbacks:{cloudflare_tunnel:$c,public_https:$p}}'; }
+in2() { body GET $A/gateways | jq -r ".[]|select(.name==\"gw-in-2\").$1"; }
+api PATCH $A/gateways/$IN2 '{"api_url":"http://10.50.0.99:8080","api_fallback_url":"http://10.50.0.12:8080"}' >/dev/null
+check "fallback in use while the primary is down" "$(body POST $A/gateways/$IN2/probe | jq -r .channel)" "fallback"
+check "a fallback without an Access token counts as public HTTPS" "$(in2 fallback_kind)" "public_https"
+check "turning it off for this gateway" "$(api PATCH $A/gateways/$IN2 '{"fallback_enabled":false}')" "HTTP 200"
+p=$(body POST $A/gateways/$IN2/probe)
+check "...the probe no longer tries it" "$(echo "$p" | jq -c '{ok,channel}')" '{"ok":false,"channel":null}'
+check "...and reports only the primary's error" "$(echo "$p" | jqr .error)" "10.50.0.99"
+check_not "...not a fallback error" "$(echo "$p" | jqr .error)" "fallback"
+check "...the row says why" "$(in2 fallback_off_reason)" "turned off for this gateway"
+check "...and keeps the URL" "$(in2 api_fallback_url)" "http://10.50.0.12:8080"
+api PATCH $A/gateways/$IN2 '{"fallback_enabled":true}' >/dev/null
+check "turned back on, it carries the probe again" "$(body POST $A/gateways/$IN2/probe | jq -r .channel)" "fallback"
+check "public HTTPS fallbacks switched off in Settings" "$(put_general "$(fb true false)")" "HTTP 200"
+check "...the gateway's fallback is not used" "$(body POST $A/gateways/$IN2/probe | jq -c '{ok,channel}')" '{"ok":false,"channel":null}'
+check "...the row says it is the Settings switch" "$(in2 fallback_off_reason)" "public HTTPS fallbacks are turned off in Settings"
+check "...a new public fallback is refused" "$(api PATCH $A/gateways/$IN2 '{"api_fallback_url":"http://10.50.0.96:8080"}')" "turned off in Settings"
+check "...turning this gateway's fallback on is refused too" "$(api PATCH $A/gateways/$IN2 '{"fallback_enabled":true}')" "turned off in Settings"
+check "...other fields can still be edited" "$(api PATCH $A/gateways/$IN2 '{"reach_mode":"none"}')" "HTTP 200"
+check "a fallback with an Access token is a Cloudflare Tunnel, still allowed" \
+  "$(api PATCH $A/gateways/$IN2 '{"access_client_id":"lab-id","access_client_secret":"lab-secret"}')" "HTTP 200"
+check "...and used" "$(body POST $A/gateways/$IN2/probe | jq -r .channel)" "fallback"
+put_general "$(fb false true)" >/dev/null
+check "Cloudflare Tunnel fallbacks switched off: not used" "$(body POST $A/gateways/$IN2/probe | jq -c '{ok,channel}')" '{"ok":false,"channel":null}'
+check "...the row names the kind" "$(in2 fallback_off_reason)" "Cloudflare Tunnel fallbacks are turned off in Settings"
+put_general "$gen" >/dev/null
+api PATCH $A/gateways/$IN2 '{"api_url":"http://10.50.0.12:8080","api_fallback_url":"","access_client_id":"","access_client_secret":""}' >/dev/null
+check "back to the primary" "$(body POST $A/gateways/$IN2/probe | jq -c '{ok,channel}')" '{"ok":true,"channel":"primary"}'
+
 echo "== LAN channel: self-signed mutual TLS (D17)"
 # the gateway side runs the real deploy/gate/lan-tls.sh and lan-https.caddy
 LT() { LAN_TLS_DIR="$LAB/.run/lan/gw-in-1" "$LAB/../deploy/gate/lan-tls.sh" "$@"; }

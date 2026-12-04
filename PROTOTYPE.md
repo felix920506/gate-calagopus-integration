@@ -63,6 +63,7 @@ Admin endpoints live under `/api/admin/gate-routing/` and serve the extension's 
 - `links`, `targets`, `zones`, `nodes`
 - `servers`, `servers/{id}/limit`, `servers/{id}/routing`, `eggs`, `eggs/{id}/routing`
 - `lan`, `lan/next`, `lan/promote`, `lan/fetch` (the panel's LAN client certificate, and fetching a gateway's, D17)
+- `settings` also carries `general.fallbacks` (which fallback kinds may be used, D18); gateways take `fallback_enabled`
 - `hostnames`, `hostnames/{id}`, `pending`, `pending/{server}/generate`
 - `setup/scratch`, `import/scan`, `import/commit`
 
