@@ -18,6 +18,7 @@ use std::sync::Arc;
 mod db;
 mod hostnames;
 mod kinds;
+mod lan;
 mod model;
 mod reconciler;
 mod routes;

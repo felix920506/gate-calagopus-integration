@@ -1,3 +1,13 @@
+{
+	# LAN channel (lan-https.caddy): the panel connects by IP address, and TLS
+	# clients send no SNI for an IP, so Caddy's SNI-to-Host check (on by
+	# default with client_auth) would answer 421. :8446 serves a single site
+	# with a single client-auth policy, so there is nothing to confuse.
+	servers :8446 {
+		strict_sni_host insecure_off
+	}
+}
+
 # The only way into Gate's API (STUDY D15). Gate listens on 127.0.0.1:8080
 # with no authentication; every channel below also requires the bearer token.
 

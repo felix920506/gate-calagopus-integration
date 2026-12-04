@@ -23,6 +23,7 @@
 | D14 | **Gateways may only forward to `proxy`-mode gateways.** A link into a `direct` gateway is rejected, because every player would then appear to come from the upstream gateway's IP. So `direct` gateways are ingress-only and `proxy` gateways are inner-only, and every gateway-to-gateway hop carries the client IP in a PROXY header. |
 | D15 | **Control channels:** the panel reaches each gateway's API over a **tailnet** (Tailscale or Headscale) by default, with an optional **HTTPS fallback** (a Cloudflare Tunnel behind Access, or a public port). The fallback is used only when the primary cannot be reached. Gate's API always sits behind Caddy on the gateway, which checks a bearer token on every channel. See §19. |
 | D16 | **Only Minecraft Java servers get hostnames.** Each egg is classified automatically from what the panel stores about it, and admins can override the result per egg and per server. Excluded servers are not queued, never get a generated hostname, and cannot be assigned one. Hostnames they already have keep routing and are flagged. See §20. |
+| D17 | **LAN control channel:** when the panel and a gateway share a private network, the primary channel may be HTTPS on the LAN with **self-signed certificates and no CA**. The panel pins the gateway's certificate(s), and the gateway's Caddy accepts only the panel's client certificate(s) (mutual TLS). Each trust list holds several certificates, so either side rotates without an outage. See §21. |
 
 ## 1. Scope
 
@@ -710,3 +711,63 @@ Java proxies count as Java: Gate can forward to a Velocity or BungeeCord server 
 
 - `kind` unit tests (4): Pterodactyl-style Paper, Velocity, custom and `-jar` eggs; Bedrock names winning over Java signals (PowerNukkitX on a Java image); Rust and a Java bot outside the Minecraft nest; override precedence.
 - `lab/ext-e2e.sh`, section "server types (D16)": the seed now has realistic Paper egg data, plus a Vanilla Bedrock and a Rust egg with a server each. The checks cover detection, the queue, refusal, the user flag, both overrides, the flag on a kept hostname, and an egg change through the panel's own `PATCH /api/admin/servers/{id}`.
+
+## 21. LAN control channel: self-signed TLS, trusted both ways (2026-12-04)
+
+Some operators run the panel and the gateways on one private network: a rack, a home lab, or a provider's private VLAN. There, a tailnet is an extra moving part, and plain HTTP would put the API token on the wire. D17 adds HTTPS on the LAN without a CA. Each side trusts the other's certificates directly, and the operator copies only public certificates between them.
+
+### Design
+
+| | Gateway side | Panel side |
+|---|---|---|
+| Own certificate | `lan/gateway.crt`, made by `lan-tls.sh init <addresses>`: ECDSA P-256, `CA:FALSE`, serverAuth, SANs from the given addresses, 10 years | client certificate in `gate_meta`, made on first use with rcgen: ECDSA P-256, `CA:FALSE`, clientAuth, 10 years; the key is encrypted with the panel key |
+| Trusts | `lan/panel-clients.pem`: Caddy `client_auth { mode require_and_verify; trust_pool file … }` | `gate_gateways.lan_certs`: reqwest `tls_certs_only`, so no public CA counts on that URL |
+| How it gets there | `lan-tls.sh trust-panel panel-client.pem` (downloaded from Settings) | **Fetch from gateway** (trust on first use, confirmed against the fingerprint `init` printed), or paste `lan/gateway.crt` |
+
+- **Defense in depth:** Caddy's `lan-https.caddy` site on `:8446` also checks `LAN_PANEL_IPS` and the bearer token, like every other channel.
+- **Fingerprints:** SHA-256 of the DER certificate, in `openssl x509 -fingerprint -sha256` form. The script and the panel print them the same way, so they can be compared by eye.
+- **Scope:** the pinned certificates apply only to the gateway's primary URL, which must be `https://` when they are set. A fallback keeps its own trust (public CAs, Cloudflare Access). A TLS failure on the primary counts as unreachable, so a configured fallback carries the pass, and the hint stays in the gateway's error.
+- **Error hints:** the panel recognizes rustls' errors and says which side to fix:
+  - an unknown gateway certificate: "fetch and save it again";
+  - a name mismatch: "regenerate it with that address";
+  - a refused client certificate: "run `lan-tls.sh trust-panel`".
+- **F22 extended:** the token is sent to whatever certificate the panel trusts, so saving a gateway certificate the panel did not trust before requires re-entering the API token. Removing certificates does not.
+- **Rotation:** both trust lists hold several certificates.
+  - Gateway certificate: `renew` stages `gateway.next.crt`; the admin appends it in the panel; `activate` switches Caddy (the old one is kept as `gateway.old.crt`); then the old one is removed from the panel.
+  - Panel certificate: **Rotate** creates the next certificate; the operator trusts it on every gateway; **Switch** makes the panel present it; then `untrust-panel` removes the old one.
+
+  A gap between steps never cuts the channel.
+- **Build cost:** rcgen is the one new dependency, together with its yasna. Every other crate it needs is already in the panel's lockfile. The panel downloads both from crates.io when it compiles the extension.
+
+### Findings
+
+- **F39: Caddy answers 421 to a mutual-TLS client that connects by IP address.**
+  - Cause: with `client_auth`, Caddy turns on `strict_sni_host`, which requires the TLS SNI to equal the Host header. TLS clients send no SNI for an IP address (RFC 6066), so the two never match.
+  - Fix: the gateway Caddyfile sets `servers :8446 { strict_sni_host insecure_off }`. That port serves one site with one client-auth policy, so there is no other site a client could reach with a certificate meant for a different one.
+  - Alternative: a DNS name in the URL, which sends SNI, avoids the issue.
+- **F40: a test that passed only because nothing was listening.** The first lab run reported "a client without the panel's certificate is refused" as passing because the port was closed. The check now requires a refused handshake (curl exit 35/55/56), not a refused connection (exit 7).
+- **Two lab races predating this work.** Both showed up while this section added time to the run, and both are fixed:
+  - Switching gateways to managed kicks a background pass, which may apply routes before the test's own sync sees them. The check now accepts "unchanged".
+  - Deleting two hostnames one by one through the API lets a background pass run in between, see one allowed removal, and carry it out. The test now deletes both rows in one statement.
+
+### Why not a CA
+
+A private CA would let either side trust "anything the CA signed". That adds a key to guard, and a revocation problem that pinning doesn't have. With a handful of gateways, trusting each certificate directly is simpler, and the lists make rotation explicit. If an operator already has an internal CA, its root should work in the same field, because the panel accepts any chain that ends at a listed certificate. This is untested.
+
+### Tested
+
+- Unit tests (`gate_client::tls`):
+  - identity generation, and that reqwest accepts it as a client identity;
+  - PEM bundle parsing, duplicate removal and bad-input errors;
+  - the error hints.
+- `lab/ext-e2e.sh`, section "LAN channel". gw-in-1's lab Caddy runs the production `lan-https.caddy` with certificates from the production `lan-tls.sh`. The checks cover:
+  - setup, and the handshake refused without a client certificate;
+  - a fetched fingerprint equal to what the script printed;
+  - token re-entry, then a probe, a sync and routing over LAN TLS;
+  - `http://` refused while certificates are pinned;
+  - the "refused the panel's client certificate" hint after `untrust-panel`;
+  - the staged gateway rotation with no failed probe;
+  - an unpinned new certificate refused, with its hint;
+  - the staged panel rotation, including removing the old certificate from the gateway.
+
+  The section leaves gw-in-1 on LAN TLS, so the rest of the run (managed mode, removals, import) also goes over it.

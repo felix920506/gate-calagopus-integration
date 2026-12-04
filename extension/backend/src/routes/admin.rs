@@ -1,7 +1,7 @@
 //! Admin API under `/api/admin/gate-routing`. These endpoints serve the
 //! extension's own admin page, so they are registered without OpenAPI docs.
 
-use crate::{db, hostnames, kinds, reconciler, settings};
+use crate::{db, hostnames, kinds, lan, reconciler, settings};
 use axum::{
     extract::{Path, Query},
     routing::{get, post, put},
@@ -51,6 +51,10 @@ pub fn router(state: &State) -> OpenApiRouter<State> {
         .route("/servers/{id}/limit", put(set_limit))
         .route("/servers/{id}/routing", put(set_server_routing))
         .route("/eggs", get(list_eggs))
+        .route("/lan", get(lan_status))
+        .route("/lan/next", post(lan_create_next).delete(lan_drop_next))
+        .route("/lan/promote", post(lan_promote))
+        .route("/lan/fetch", post(lan_fetch))
         .route("/eggs/{id}/routing", put(set_egg_routing))
         .route("/hostnames", get(list_hostnames).post(create_hostname))
         .route("/hostnames/{id}", axum::routing::patch(update_hostname).delete(delete_hostname))
@@ -190,6 +194,9 @@ struct GatewayPayload {
     /// Cloudflare Access service token for the fallback. `None` keeps, `""` clears.
     access_client_id: Option<String>,
     access_client_secret: Option<String>,
+    /// LAN TLS (D17): PEM certificate(s) to accept from the primary URL.
+    /// `None` keeps them, `""` clears them (back to tailnet/public trust).
+    lan_certs: Option<String>,
     upstream_address: Option<String>,
     egress_ips: Option<Vec<String>>,
     reach_mode: Option<String>,
@@ -211,6 +218,12 @@ fn check_gateway_fields(p: &GatewayPayload) -> Result<(), ApiResponse> {
         if p.api_url.as_deref().is_some_and(|a| a.trim_end_matches('/') == u.trim_end_matches('/')) {
             return Err(bad("api_fallback_url must differ from api_url"));
         }
+    }
+    if let Some(c) = p.lan_certs.as_deref().filter(|c| !c.trim().is_empty()) {
+        if c.len() > 64 * 1024 {
+            return Err(bad("lan_certs: at most 64 KiB"));
+        }
+        gate_client::tls::parse_pem_bundle(c).map_err(|e| bad(format!("lan_certs: {e}")))?;
     }
     if p.access_client_id.as_deref().is_some_and(|i| i.len() > 255) {
         return Err(bad("access_client_id: at most 255 characters"));
@@ -262,6 +275,62 @@ async fn encrypt_token(state: &State, token: &Option<String>) -> Result<Option<O
         Some("") => Some(None),
         Some(t) => Some(Some(state.database.encrypt_base64(t.to_string()).await?.to_string())),
     })
+}
+
+/// `None` keeps, `Some(None)` clears, `Some(Some(pem))` sets (normalized).
+fn lan_bundle(v: &Option<String>) -> Result<Option<Option<String>>, ApiResponse> {
+    Ok(match v.as_deref().map(str::trim) {
+        None => None,
+        Some("") => Some(None),
+        Some(c) => Some(Some(gate_client::tls::normalize_bundle(c).map_err(|e| bad(format!("lan_certs: {e}")))?)),
+    })
+}
+
+// ---- LAN TLS (D17) ---------------------------------------------------------
+
+async fn lan_status(state: GetState, permissions: GetPermissionManager) -> ApiResponseResult {
+    permissions.has_admin_permission(INFRA)?;
+    ApiResponse::new_serialized(lan::status(&state).await?).ok()
+}
+
+async fn lan_create_next(state: GetState, permissions: GetPermissionManager, activity: GetAdminActivityLogger) -> ApiResponseResult {
+    permissions.has_admin_permission(INFRA)?;
+    lan::create_next(&state).await?;
+    activity.log("gate-routing:lan.client.next", json!({})).await;
+    ApiResponse::new_serialized(lan::status(&state).await?).ok()
+}
+
+async fn lan_drop_next(state: GetState, permissions: GetPermissionManager, activity: GetAdminActivityLogger) -> ApiResponseResult {
+    permissions.has_admin_permission(INFRA)?;
+    lan::drop_next(&state).await?;
+    activity.log("gate-routing:lan.client.drop-next", json!({})).await;
+    ApiResponse::new_serialized(lan::status(&state).await?).ok()
+}
+
+async fn lan_promote(state: GetState, permissions: GetPermissionManager, activity: GetAdminActivityLogger) -> ApiResponseResult {
+    permissions.has_admin_permission(INFRA)?;
+    if !lan::promote(&state).await? {
+        return Err(bad("there is no next client certificate to switch to"));
+    }
+    activity.log("gate-routing:lan.client.promote", json!({})).await;
+    reconciler::kick();
+    ApiResponse::new_serialized(lan::status(&state).await?).ok()
+}
+
+#[derive(Deserialize)]
+struct FetchPayload {
+    url: String,
+}
+
+/// Fetches the certificate a gateway presents, for an admin to compare with
+/// what `lan-tls.sh` printed on the gateway. Nothing is stored.
+async fn lan_fetch(state: GetState, permissions: GetPermissionManager, shared::Payload(p): shared::Payload<FetchPayload>) -> ApiResponseResult {
+    permissions.has_admin_permission(INFRA)?;
+    gate_client::check_api_url(&p.url).map_err(|e| bad(format!("url: {e}")))?;
+    let identity = lan::identity(&state).await?;
+    let pem = gate_client::fetch_certificate(&p.url, Some(&identity)).await.map_err(|e| bad(format!("cannot fetch the certificate: {e}")))?;
+    let fingerprint = gate_client::tls::fingerprints(&pem).ok().and_then(|f| f.into_iter().next());
+    ApiResponse::new_serialized(json!({ "pem": pem, "fingerprint": fingerprint })).ok()
 }
 
 fn map_unique(e: sqlx::Error) -> ApiResponse {
@@ -328,11 +397,15 @@ async fn create_gateway(
     };
     let token = encrypt_token(&state, &p.api_token).await?.flatten();
     let access_secret = encrypt_token(&state, &p.access_client_secret).await?.flatten();
+    let lan_certs = lan_bundle(&p.lan_certs)?.flatten();
+    if lan_certs.is_some() && !api_url.starts_with("https://") {
+        return Err(bad("a gateway certificate (LAN TLS) needs an https:// API URL"));
+    }
     let mut tx = state.database.write().begin().await?;
     let (id,): (Uuid,) = sqlx::query_as(
         "INSERT INTO gate_gateways (name, api_url, api_token, upstream_address, egress_ips, reach_mode, \
-         api_fallback_url, access_client_id, access_client_secret) \
-         VALUES ($1, $2, $3, $4, $5, $6, NULLIF($7, ''), NULLIF($8, ''), $9) RETURNING uuid",
+         api_fallback_url, access_client_id, access_client_secret, lan_certs) \
+         VALUES ($1, $2, $3, $4, $5, $6, NULLIF($7, ''), NULLIF($8, ''), $9, $10) RETURNING uuid",
     )
     .bind(name)
     .bind(api_url)
@@ -343,6 +416,7 @@ async fn create_gateway(
     .bind(p.api_fallback_url.as_deref().map(str::trim))
     .bind(p.access_client_id.as_deref().map(str::trim))
     .bind(access_secret)
+    .bind(&lan_certs)
     .fetch_one(&mut *tx)
     .await
     .map_err(map_unique)?;
@@ -364,14 +438,14 @@ async fn update_gateway(
 ) -> ApiResponseResult {
     permissions.has_admin_permission(INFRA)?;
     check_gateway_fields(&p)?;
-    let current: Option<(String, bool, Option<String>, bool)> = sqlx::query_as(
-        "SELECT api_url, COALESCE(api_token, '') <> '', api_fallback_url, COALESCE(access_client_secret, '') <> '' \
+    let current: Option<(String, bool, Option<String>, bool, Option<String>)> = sqlx::query_as(
+        "SELECT api_url, COALESCE(api_token, '') <> '', api_fallback_url, COALESCE(access_client_secret, '') <> '', lan_certs \
          FROM gate_gateways WHERE uuid = $1",
     )
     .bind(id)
     .fetch_optional(state.database.read())
     .await?;
-    let Some((current_url, has_token, current_fallback, has_access_secret)) = current else {
+    let Some((current_url, has_token, current_fallback, has_access_secret, current_lan)) = current else {
         return Err(bad("gateway not found").with_status(axum::http::StatusCode::NOT_FOUND));
     };
     let norm = |u: &str| u.trim().trim_end_matches('/').to_string();
@@ -385,9 +459,24 @@ async fn update_gateway(
             return Err(bad("api_fallback_url must differ from api_url"));
         }
     }
+    let lan_certs = lan_bundle(&p.lan_certs)?;
+    let effective_lan = lan_certs.clone().unwrap_or(current_lan.clone());
+    if effective_lan.is_some() && !p.api_url.as_deref().unwrap_or(&current_url).starts_with("https://") {
+        return Err(bad("a gateway certificate (LAN TLS) needs an https:// API URL"));
+    }
+    // trusting a certificate the panel did not trust before can redirect the
+    // token as surely as a new URL can
+    let old_fps: BTreeSet<String> =
+        current_lan.as_deref().and_then(|c| gate_client::tls::fingerprints(c).ok()).unwrap_or_default().into_iter().collect();
+    let new_cert = lan_certs.as_ref().and_then(|c| c.as_deref()).is_some_and(|c| {
+        gate_client::tls::fingerprints(c).unwrap_or_default().iter().any(|f| !old_fps.contains(f))
+    });
     // never send a stored secret to a URL it was not entered for (F22)
     if has_token && p.api_token.is_none() && (url_changed || fallback_changed) {
         return Err(bad("re-enter the API token (or clear it) when changing an API URL"));
+    }
+    if has_token && p.api_token.is_none() && new_cert {
+        return Err(bad("re-enter the API token (or clear it) when trusting a new gateway certificate"));
     }
     if has_access_secret && p.access_client_secret.is_none() && fallback_changed {
         return Err(bad("re-enter the Access client secret (or clear it) when changing the fallback URL"));
@@ -402,7 +491,8 @@ async fn update_gateway(
          api_fallback_url = CASE WHEN $9::text IS NULL THEN api_fallback_url ELSE NULLIF($9, '') END, \
          access_client_id = CASE WHEN $10::text IS NULL THEN access_client_id ELSE NULLIF($10, '') END, \
          access_client_secret = CASE WHEN $11 THEN $12 ELSE access_client_secret END, \
-         api_channel = CASE WHEN $3::text IS NULL AND $9::text IS NULL THEN api_channel END \
+         api_channel = CASE WHEN $3::text IS NULL AND $9::text IS NULL THEN api_channel END, \
+         lan_certs = CASE WHEN $13 THEN $14 ELSE lan_certs END \
          WHERE uuid = $1",
     )
     .bind(id)
@@ -417,6 +507,8 @@ async fn update_gateway(
     .bind(p.access_client_id.as_deref().map(str::trim))
     .bind(access_secret.is_some())
     .bind(access_secret.clone().flatten())
+    .bind(lan_certs.is_some())
+    .bind(lan_certs.clone().flatten())
     .execute(&mut *tx)
     .await
     .map_err(map_unique)?;
@@ -430,7 +522,8 @@ async fn update_gateway(
             "gate-routing:gateway.update",
             json!({
                 "uuid": id, "token_changed": token.is_some(), "api_url": p.api_url,
-                "api_fallback_url": p.api_fallback_url, "access_secret_changed": access_secret.is_some()
+                "api_fallback_url": p.api_fallback_url, "access_secret_changed": access_secret.is_some(),
+                "lan_fingerprints": lan_certs.as_ref().map(|c| c.as_deref().and_then(|c| gate_client::tls::fingerprints(c).ok()))
             }),
         )
         .await;

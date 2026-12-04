@@ -27,6 +27,9 @@ pub struct GatewayRow {
     pub has_access_secret: bool,
     /// The channel that answered in the last pass: `primary` or `fallback`.
     pub api_channel: Option<String>,
+    /// LAN TLS (D17): the only certificate(s) accepted from the primary URL.
+    pub lan_certs: Option<String>,
+    pub lan_fingerprints: Vec<String>,
     pub upstream_address: String,
     pub egress_ips: Vec<String>,
     pub reach_mode: String,
@@ -41,7 +44,7 @@ pub struct GatewayRow {
 
 pub async fn gateways(db: &PgPool) -> Result<Vec<GatewayRow>, sqlx::Error> {
     let rows = sqlx::query(
-        "SELECT uuid, name, api_url, api_token, api_fallback_url, access_client_id, access_client_secret, api_channel, \
+        "SELECT uuid, name, api_url, api_token, api_fallback_url, access_client_id, access_client_secret, api_channel, lan_certs, \
          upstream_address, egress_ips, reach_mode, mode, detected, known_hosts, last_sync_at, last_error \
          FROM gate_gateways ORDER BY name",
     )
@@ -55,6 +58,7 @@ pub async fn gateways(db: &PgPool) -> Result<Vec<GatewayRow>, sqlx::Error> {
         let uuid: Uuid = r.try_get("uuid")?;
         let token: Option<String> = r.try_get("api_token")?;
         let access_secret: Option<String> = r.try_get("access_client_secret")?;
+        let lan_certs: Option<String> = r.try_get("lan_certs")?;
         let mut g = GatewayRow {
             uuid,
             name: r.try_get("name")?,
@@ -66,6 +70,8 @@ pub async fn gateways(db: &PgPool) -> Result<Vec<GatewayRow>, sqlx::Error> {
             has_access_secret: access_secret.as_deref().is_some_and(|t| !t.is_empty()),
             access_client_secret_enc: access_secret,
             api_channel: r.try_get("api_channel")?,
+            lan_fingerprints: lan_certs.as_deref().and_then(|p| gate_client::tls::fingerprints(p).ok()).unwrap_or_default(),
+            lan_certs,
             upstream_address: r.try_get("upstream_address")?,
             egress_ips: r.try_get("egress_ips")?,
             reach_mode: r.try_get("reach_mode")?,

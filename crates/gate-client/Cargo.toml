@@ -13,6 +13,12 @@ url.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+# LAN TLS (D17): the panel's self-signed client certificate and fingerprints.
+# rcgen and yasna are the only crates the panel's build does not already have.
+rcgen = "0.14"
+time = "0.3"
+sha2 = "0.10"
+base64 = "0.22"
 
 [dev-dependencies]
 tokio.workspace = true

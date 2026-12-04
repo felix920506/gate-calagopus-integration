@@ -58,6 +58,18 @@ pub fn last_pass() -> Option<LastPass> {
 /// whose token cannot be decrypted) is left out and shows up as unreachable.
 pub async fn gate_clients(state: &State, rows: &[db::GatewayRow]) -> BTreeMap<String, GateClient> {
     let mut out = BTreeMap::new();
+    // the panel's TLS client certificate, if any gateway uses LAN TLS (D17)
+    let identity = if rows.iter().any(|g| g.lan_certs.is_some()) {
+        match crate::lan::identity(state).await {
+            Ok(i) => Some(i),
+            Err(e) => {
+                tracing::error!("gate routing: cannot load the panel's LAN client certificate: {e:#}");
+                None
+            }
+        }
+    } else {
+        None
+    };
     for g in rows {
         let Ok(token) = decrypt(state, &g.name, "API token", &g.api_token_enc).await else { continue };
         let Ok(access_secret) = decrypt(state, &g.name, "Access client secret", &g.access_client_secret_enc).await else {
@@ -70,7 +82,17 @@ pub async fn gate_clients(state: &State, rows: &[db::GatewayRow]) -> BTreeMap<St
                 _ => ep,
             }
         });
-        match GateClient::with_endpoints(Endpoint::new(&g.api_url), fallback, token) {
+        let primary = match g.lan_certs.as_deref() {
+            Some(certs) => match Endpoint::new(&g.api_url).lan_tls(certs, identity.as_ref()) {
+                Ok(ep) => ep,
+                Err(e) => {
+                    tracing::error!(gateway = %g.name, "gate routing: LAN TLS for the primary URL: {e}");
+                    continue;
+                }
+            },
+            None => Endpoint::new(&g.api_url),
+        };
+        match GateClient::with_endpoints(primary, fallback, token) {
             Ok(c) => {
                 out.insert(g.name.clone(), c);
             }

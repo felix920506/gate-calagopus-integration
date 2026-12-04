@@ -51,6 +51,10 @@ for (const [tab, name, expect] of tabs) {
   await page.getByRole('tab', { name: tab }).click();
   await shot(name, expect);
 }
+// the gateway form with LAN TLS (D17): gw-in-1 is left on it by ext-e2e
+await page.getByRole('tab', { name: 'Gateways' }).click();
+await page.getByRole('row', { name: /gw-in-1/ }).getByRole('button', { name: 'Edit' }).click();
+await shot('04b-gateway-lan-tls', ['Gateway certificate (LAN TLS)', 'BEGIN CERTIFICATE', 'Fetch from gateway']);
 await page.getByRole('tab', { name: 'Import' }).click();
 const scan = page.getByRole('button', { name: /scan/i }).first();
 if (await scan.count()) {

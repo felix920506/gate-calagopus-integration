@@ -45,10 +45,10 @@ Upload the archive on a Calagopus `:heavy` deployment (Admin → Extensions), or
   - **Overview:** setup banner (import or start from scratch), counts, per-gateway status, *Sync now*, *Preview next pass*.
   - **Hostnames:** the pending queue (assign, or generate `<uuid_short>.<default zone>`), assigning a hostname with an optional edge target and pinned allocation, the per-server limit, the hostname list with routing and DNS state.
   - **Server types:** every egg with its detected kind (Minecraft Java or not, and why) and an override: Automatic, Route or Exclude (D16).
-  - **Gateways:** add or edit, probe (inbound mode and trusted proxies read from Gate), live-vs-next-pass diff, observe/managed switch.
+  - **Gateways:** add or edit (tailnet or LAN primary with a pinned certificate, optional fallback), probe (inbound mode and trusted proxies read from Gate), live-vs-next-pass diff, observe/managed switch.
   - **Topology:** links (refused if they break a graph rule, e.g. D14), edge targets, zones (the Cloudflare zone id is looked up if left empty), node addresses.
   - **Import:** scan the live gateways, review the classification, commit (blocked rows need an explicit override, F6).
-  - **Settings:** Cloudflare token (stored encrypted) and API base, grace period, sync interval, persist, reserved names, MOTDs.
+  - **Settings:** the LAN client certificate (download, staged rotation), Cloudflare token (stored encrypted) and API base, grace period, sync interval, persist, reserved names, MOTDs.
 - **Server page** "Hostnames" for users: read-only (D5); shows each address and whether it is routed. A server that is not routed by hostname says players use its address and port.
 - **Admin server page** "Hostnames" tab: assign, generate, remove, the limit, and the server's routing override (D16).
 - **Background task** `gate-routing-sync`: one pass every `sync_interval_secs` (default 30 s), and about a second after any change made through the extension or to a server (update hook and server events). It expires pending entries whose grace period passed, stores each gateway's last probe and carried hosts (F5), and records each hostname's DNS state.
@@ -62,6 +62,7 @@ Admin endpoints live under `/api/admin/gate-routing/` and serve the extension's 
 - `gateways`, `gateways/{id}`, `gateways/{id}/probe`, `gateways/{id}/diff`, `gateways/{id}/mode`
 - `links`, `targets`, `zones`, `nodes`
 - `servers`, `servers/{id}/limit`, `servers/{id}/routing`, `eggs`, `eggs/{id}/routing`
+- `lan`, `lan/next`, `lan/promote`, `lan/fetch` (the panel's LAN client certificate, and fetching a gateway's, D17)
 - `hostnames`, `hostnames/{id}`, `pending`, `pending/{server}/generate`
 - `setup/scratch`, `import/scan`, `import/commit`
 
@@ -87,7 +88,7 @@ lab/lab.sh build      # compile gatectl and the lab tools into lab/.run/bin
 lab/lab.sh up         # start the panel (heavy image) and the lab; seed the panel DB and the operator's edge records
 lab/lab.sh ext        # package the extension and install it in the lab panel (compiles on restart)
 lab/e2e.sh            # gatectl scenario (32 checks)
-lab/ext-e2e.sh        # extension scenario through its HTTP API (112 checks)
+lab/ext-e2e.sh        # extension scenario through its HTTP API (141 checks)
 lab/ui-smoke.sh       # after ext-e2e: every page in Chromium (Playwright), screenshots in lab/.run/ui/
 lab/import-demo.sh scan|commit   # gatectl import of a hand-written legacy setup
 lab/lab.sh ping 10.10.0.11:25565 --host survival.play.example.com --login
@@ -134,6 +135,7 @@ Topology:
   - "start from scratch" leaves their servers out of the queue, and assigning them a hostname is refused;
   - a server override and an egg override each join or leave the queue; a hostname kept on an excluded server is flagged;
   - changing a server's egg through the panel's own API queues it, and changing it back removes it.
+- **LAN channel (D17):** gw-in-1 is switched to mutual TLS with the production `lan-https.caddy` and `lan-tls.sh`. The checks cover the fingerprint comparison, token re-entry, probing, syncing and routing over it, both staged rotations, and the hints for an untrusted certificate on either side.
 - **User view:** the server API lists hostnames, their live state and the limit, and `feature_limits.hostnames` appears on the server object.
 - **Background loop:** suspension shows its MOTD; deleting a hostname removes its record without a manual sync.
 - **Import scan:** the managed setup classifies cleanly.

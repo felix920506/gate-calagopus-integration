@@ -35,7 +35,14 @@ services:
     network_mode: "service:gw-in-1"
     environment:
       GATE_API_TOKEN: ${GW_IN_1_TOKEN:-lab-token-gw-in-1}
-    volumes: ["./Caddyfile:/etc/caddy/Caddyfile:ro"]
+      # the panel's address on mgmt (LAN channel, D17)
+      LAN_PANEL_IPS: 10.50.0.3/32
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      # ext-e2e enables deploy/gate/lan-https.caddy here, with certificates
+      # made by deploy/gate/lan-tls.sh in ./.run/lan/gw-in-1
+      - ./.run/caddy-enabled:/etc/caddy/enabled:ro
+      - ./.run/lan/gw-in-1:/etc/caddy/lan:ro
     restart: unless-stopped
   gw-in-2:
     <<: *gate

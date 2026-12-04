@@ -14,10 +14,12 @@ import {
   Table,
   Tabs,
   Text,
+  Textarea,
   TextInput,
 } from '@mantine/core';
 import { useEffect, useState } from 'react';
 import { api, type Json } from './api.ts';
+import LanClient from './LanClient.tsx';
 import ServerTypes from './ServerTypes.tsx';
 import { LoadError, Section, stateColor, useAction, useLoad, when } from './ui.tsx';
 
@@ -550,12 +552,56 @@ const emptyGateway = {
   api_fallback_url: '',
   access_client_id: '',
   access_client_secret: '',
+  lan_certs: '',
   upstream_address: '',
   egress_ips: '',
   reach_mode: 'none',
   reach_nodes: [] as string[],
   reach_locations: [] as string[],
 };
+
+// LAN TLS (D17): the gateway's self-signed certificate, the only one the
+// panel accepts on the primary URL. Fetched and confirmed by fingerprint, or
+// pasted from lan/gateway.crt.
+function LanCertificate({ form, setForm }: { form: Json; setForm: (f: Json) => void }) {
+  const action = useAction();
+  const fetchCert = () =>
+    action.run(async () => {
+      const r = await api.post('/lan/fetch', { url: form.api_url });
+      const ok = window.confirm(
+        `The gateway presented a certificate with SHA-256 fingerprint\n\n${r.fingerprint}\n\n` +
+          'Trust it only if this is the fingerprint lan-tls.sh printed on the gateway.',
+      );
+      if (ok) setForm({ ...form, lan_certs: r.pem });
+    });
+  if (!form.api_url.startsWith('https://') && !form.lan_certs) return null;
+  return (
+    <Stack gap={4}>
+      {action.feedback}
+      <Textarea
+        label='Gateway certificate (LAN TLS)'
+        description="Self-signed certificate(s) from the gateway's lan/gateway.crt. When set, the primary URL accepts only these and the panel presents its client certificate (Settings). Leave empty for a URL with a public certificate."
+        placeholder='-----BEGIN CERTIFICATE-----'
+        autosize
+        minRows={2}
+        maxRows={8}
+        styles={{ input: { fontFamily: 'monospace', fontSize: 11 } }}
+        value={form.lan_certs}
+        onChange={(e) => setForm({ ...form, lan_certs: e.currentTarget.value })}
+      />
+      <Group>
+        <Button size='xs' variant='light' loading={action.busy} disabled={!form.api_url.startsWith('https://')} onClick={fetchCert}>
+          Fetch from gateway
+        </Button>
+        {form.lan_certs && (
+          <Button size='xs' variant='subtle' color='gray' onClick={() => setForm({ ...form, lan_certs: '' })}>
+            Clear
+          </Button>
+        )}
+      </Group>
+    </Stack>
+  );
+}
 
 function Gateways() {
   const gateways = useLoad<Json[]>(() => api.get('/gateways'));
@@ -580,6 +626,7 @@ function Gateways() {
             api_fallback_url: g.api_fallback_url ?? '',
             access_client_id: g.access_client_id ?? '',
             access_client_secret: '',
+            lan_certs: g.lan_certs ?? '',
             upstream_address: g.upstream_address,
             egress_ips: g.egress_ips.join(', '),
             reach_mode: g.reach_mode,
@@ -653,6 +700,12 @@ function Gateways() {
                     <Text size='xs' c='dimmed'>
                       fallback {g.api_fallback_url}
                       {g.has_access_secret ? ' (Access token set)' : ''}
+                    </Text>
+                  )}
+                  {g.lan_fingerprints?.length > 0 && (
+                    <Text size='xs' c='dimmed' title={g.lan_fingerprints.join('\n')}>
+                      LAN TLS, pinned {g.lan_fingerprints[0].slice(0, 23)}…
+                      {g.lan_fingerprints.length > 1 ? ` (+${g.lan_fingerprints.length - 1})` : ''}
                     </Text>
                   )}
                   {g.api_channel === 'fallback' && (
@@ -761,7 +814,7 @@ function Gateways() {
             <TextInput label='Name' value={form.name} onChange={(e) => setForm({ ...form, name: e.currentTarget.value })} />
             <TextInput
               label='API URL'
-              description='Primary: the API front on the tailnet, e.g. http://100.x.y.z:8444'
+              description='Primary: the tailnet (http://100.x.y.z:8444) or a LAN with self-signed TLS (https://10.0.0.5:8446)'
               value={form.api_url}
               onChange={(e) => setForm({ ...form, api_url: e.currentTarget.value })}
             />
@@ -772,6 +825,7 @@ function Gateways() {
               onChange={(e) => setForm({ ...form, api_token: e.currentTarget.value })}
             />
           </Group>
+          <LanCertificate form={form} setForm={setForm} />
           <Group grow>
             <TextInput
               label='Fallback API URL'
@@ -1303,6 +1357,7 @@ function Settings() {
           readOnly
         />
       </Section>
+      <LanClient />
       <Section title='Hostnames and sync'>
         <NumberInput
           label='Minutes a new server waits for an admin before a hostname is generated'

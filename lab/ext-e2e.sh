@@ -164,8 +164,11 @@ check "...and nothing changed" "$(body GET $A/gateways | jq -r '.[]|select(.name
 check "confirmed switch accepted" "$(api POST $A/gateways/$IN3/mode '{"mode":"managed","confirm_dropped":true}')" "HTTP 200"
 for g in $IN1 $IN2 $FA $FB; do api POST $A/gateways/$g/mode '{"mode":"managed"}' >/dev/null; done
 s=$(body POST $A/sync)
-check "inner gateways applied" "$(echo "$s" | jq -r '.gateways["gw-fra-a"].action')" "applied"
-check "ingress gateways applied" "$(echo "$s" | jq -r '.gateways["gw-in-1"].action')" "applied"
+# the mode switches kick the background pass, which may apply first: then this
+# sync finds the routes already there ("unchanged")
+applied() { echo "$s" | jq -r --arg g "$1" '.gateways[$g].action|if startswith("applied") or startswith("unchanged") then "applied or unchanged" else . end'; }
+check "inner gateways applied" "$(applied gw-fra-a)" "applied or unchanged"
+check "ingress gateways applied" "$(applied gw-in-1)" "applied or unchanged"
 live=$(echo "$s" | jq -r '.live_hostnames|join(",")')
 check "survival live" "$live" "survival.play.example.com"
 check "generated hostname live" "$live" "0a050000.play.example.com"
@@ -258,11 +261,75 @@ p=$(body POST $A/gateways/$IN2/probe)
 check "back on the primary once it answers" "$(echo "$p" | jq -c '{ok,channel}')" '{"ok":true,"channel":"primary"}'
 check "...with the fallback cleared" "$(body GET $A/gateways | jq -r '.[]|select(.name=="gw-in-2").api_fallback_url')" "null"
 
+echo "== LAN channel: self-signed mutual TLS (D17)"
+# the gateway side runs the real deploy/gate/lan-tls.sh and lan-https.caddy
+LT() { LAN_TLS_DIR="$LAB/.run/lan/gw-in-1" "$LAB/../deploy/gate/lan-tls.sh" "$@"; }
+caddy_reload() { docker exec gcp-lab-gw-in-1-api-1 caddy reload --force --config /etc/caddy/Caddyfile >/dev/null 2>&1; }
+lan_probe() { body POST $A/gateways/$IN1/probe; }
+in1() { body GET $A/gateways | jq -r ".[]|select(.name==\"gw-in-1\").$1"; }
+out=$(LT init 10.50.0.11)
+check "lan-tls.sh makes a gateway certificate for the LAN address" "$out" "IP Address:10.50.0.11"
+GWFP=$(echo "$out" | sed -n 's/^Gateway certificate[^:]*: //p')
+lan=$(body GET $A/lan)
+PFP=$(echo "$lan" | jqr .current.fingerprint)
+check "the panel has a client certificate (created on first use)" "$PFP" ":"
+check "...and only its public part is shown" "$(echo "$lan" | jq -r .current.pem)" "BEGIN CERTIFICATE"
+check_not "...never the key" "$lan" "PRIVATE KEY"
+check "lan-tls.sh trusts the panel's client certificate" "$(echo "$lan" | jq -r .current.pem | LT trust-panel -)" "trusted panel certificate $PFP"
+check "...once" "$(echo "$lan" | jq -r .current.pem | LT trust-panel -)" "already trusted"
+cp "$LAB/../deploy/gate/lan-https.caddy" .run/caddy-enabled/ && caddy_reload
+r=$(curl -sk -o /dev/null -w '%{http_code}' https://10.50.0.11:8446/; echo " exit=$?")
+check "a client without the panel's certificate gets no HTTP answer" "$r" "000 exit="
+check_not "...because the handshake is refused, not the port (curl exit 7)" "$r" "exit=7"
+f=$(body POST $A/lan/fetch '{"url":"https://10.50.0.11:8446"}')
+check "the panel fetches the gateway's certificate" "$(echo "$f" | jqr .fingerprint)" "$GWFP"
+PEM=$(echo "$f" | jqr .pem)
+body_lan() { jq -nc --arg c "$1" --arg t "$2" '{api_url:"https://10.50.0.11:8446",lan_certs:$c} + (if $t=="" then {} else {api_token:$t} end)'; }
+check "trusting a new gateway certificate needs the token again" "$(api PATCH $A/gateways/$IN1 "$(body_lan "$PEM" "")")" "re-enter the API token"
+check "...with it, the switch to LAN TLS is saved" "$(api PATCH $A/gateways/$IN1 "$(body_lan "$PEM" lab-token-gw-in-1)")" "HTTP 200"
+check "the row shows the pinned fingerprint" "$(in1 'lan_fingerprints[0]')" "$GWFP"
+check "probe over LAN TLS" "$(lan_probe | jq -c '{ok,channel}')" '{"ok":true,"channel":"primary"}'
+s=$(body POST $A/sync)
+check "a pass over LAN TLS applies" "$(echo "$s" | jq -r '.gateways["gw-in-1"].error')" "false"
+check "...and gw-in-1 still routes" "$(ping 10.10.0.11:25565 --host survival.play.example.com --login)" "fra-"
+check "http:// with a pinned certificate is refused" "$(api PATCH $A/gateways/$IN1 '{"api_url":"http://10.50.0.11:8443","api_token":"lab-token-gw-in-1"}')" "needs an https:// API URL"
+
+LT untrust-panel "$PFP" >/dev/null 2>&1; caddy_reload
+check "gateway stops trusting the panel: the probe says so" "$(lan_probe | jqr .error)" "refused the panel's client certificate"
+echo "$lan" | jq -r .current.pem | LT trust-panel - >/dev/null; caddy_reload
+
+# gateway certificate rotation: stage, trust both in the panel, activate, drop the old one
+NEWFP=$(LT renew 10.50.0.11 | sed -n 's/^Gateway certificate[^:]*: //p')
+BOTH="$PEM$(cat .run/lan/gw-in-1/gateway.next.crt)"
+check "adding the staged certificate in the panel (token re-entered)" "$(api PATCH $A/gateways/$IN1 "$(body_lan "$BOTH" lab-token-gw-in-1)")" "HTTP 200"
+LT activate >/dev/null; caddy_reload
+check "after activate the gateway presents the new certificate" "$(body POST $A/lan/fetch '{"url":"https://10.50.0.11:8446"}' | jqr .fingerprint)" "$NEWFP"
+check "...and the panel still connects" "$(lan_probe | jqr .ok)" "true"
+NEWPEM=$(cat .run/lan/gw-in-1/gateway.crt)
+check "dropping the old certificate needs no token" "$(api PATCH $A/gateways/$IN1 "$(body_lan "$NEWPEM" "")")" "HTTP 200"
+LT renew 10.50.0.11 >/dev/null; LT activate >/dev/null; caddy_reload
+check "a gateway certificate the panel never saw is refused" "$(lan_probe | jqr .error)" "presented a certificate the panel does not trust"
+check "...and the fallback is not involved (none configured)" "$(in1 api_channel)" "null"
+GOOD=$(cat .run/lan/gw-in-1/gateway.crt)
+api PATCH $A/gateways/$IN1 "$(body_lan "$GOOD" lab-token-gw-in-1)" >/dev/null
+check "re-pinned" "$(lan_probe | jqr .ok)" "true"
+
+# panel client certificate rotation: next, trust it on the gateway, promote, drop the old one
+n=$(body POST $A/lan/next)
+NFP=$(echo "$n" | jqr .next.fingerprint)
+check "a next client certificate is created" "$NFP" ":"
+echo "$n" | jq -r .next.pem | LT trust-panel - >/dev/null; caddy_reload
+check "promote" "$(body POST $A/lan/promote | jqr .current.fingerprint)" "$NFP"
+check "...the panel presents it and connects" "$(lan_probe | jqr .ok)" "true"
+LT untrust-panel "$PFP" >/dev/null; caddy_reload
+check "...still connects once the old one is removed on the gateway" "$(lan_probe | jqr .ok)" "true"
+check "promote with nothing staged is refused" "$(api POST $A/lan/promote)" "HTTP 400"
+
 echo "== removal limit"
 put_general "$(echo "$gen" | jq -c '.removal_limit=1')" >/dev/null
-for n in creative.play.example.com 0a050000.play.example.com; do
-  api DELETE $A/hostnames/$(body GET "$A/hostnames?search=$n" | jq -r '.[0].uuid') >/dev/null
-done
+# both at once (one statement): deleted one by one through the API, a
+# background pass could run in between and see a single, allowed removal
+psql_panel "delete from gate_hostnames where hostname in ('creative.play.example.com','0a050000.play.example.com')" >/dev/null
 s=$(body POST $A/sync)
 check "removing 2 routes at once is held back" "$(echo "$s" | jq -c .held)" "gw-in-1: 2 hostname routes"
 check "...DNS deletions too" "$(echo "$s" | jq -c .held)" "record deletions"

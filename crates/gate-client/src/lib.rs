@@ -7,6 +7,12 @@
 //! Cloudflare Tunnel behind Access). The fallback is used only when the
 //! primary cannot be reached at all; an answer from the primary, even an
 //! error, is final, so a misconfigured primary is never masked.
+//!
+//! An endpoint on a private LAN can use self-signed TLS instead (D17, see
+//! [`tls`]): it trusts only the gateway's own certificate(s) and presents
+//! the panel's client certificate.
+
+pub mod tls;
 
 use gate_routing_core::route::LiteRoute;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -19,7 +25,7 @@ const SERVICE: &str = "minekube.gate.v1.GateService";
 
 #[derive(Debug, Error)]
 pub enum GateError {
-    #[error("transport: {}", chain(.0))]
+    #[error("transport: {}", explain(.0))]
     Transport(#[from] reqwest::Error),
     /// Neither endpoint could be reached.
     #[error("primary API unreachable ({primary}); fallback unreachable too ({fallback})")]
@@ -111,16 +117,59 @@ fn chain(e: &dyn std::error::Error) -> String {
     out
 }
 
+/// The chain, plus a hint when it is a TLS failure we recognize.
+fn explain(e: &dyn std::error::Error) -> String {
+    let c = chain(e);
+    match tls::hint(&c) {
+        Some(h) => format!("{c} ({h})"),
+        None => c,
+    }
+}
+
+fn builder() -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .connect_timeout(Duration::from_secs(5))
+        // never follow a redirect off the endpoint (the token would go along)
+        .redirect(reqwest::redirect::Policy::none())
+}
+
 /// One way to reach a gateway's API.
 #[derive(Debug, Clone)]
 pub struct Endpoint {
     base: String,
     headers: Vec<(String, String)>,
+    /// Its own HTTP client when it uses LAN TLS (pinned certificates and a
+    /// client certificate); otherwise the shared one.
+    http: Option<reqwest::Client>,
 }
 
 impl Endpoint {
     pub fn new(base_url: &str) -> Self {
-        Self { base: base_url.trim_end_matches('/').to_string(), headers: vec![] }
+        Self { base: base_url.trim_end_matches('/').to_string(), headers: vec![], http: None }
+    }
+
+    /// LAN TLS (D17): trust only the certificates in `trusted_pem` (the
+    /// gateway's self-signed certificate, or several during a rotation), with
+    /// no public CA, and present `identity` as the TLS client certificate.
+    /// The host in the URL must be among the certificate's names.
+    pub fn lan_tls(mut self, trusted_pem: &str, identity: Option<&tls::ClientIdentity>) -> Result<Self, String> {
+        if !self.base.starts_with("https://") {
+            return Err("a pinned gateway certificate needs an https:// API URL".into());
+        }
+        let ders = tls::parse_pem_bundle(trusted_pem)?;
+        let mut certs = vec![];
+        for d in &ders {
+            certs.push(reqwest::Certificate::from_der(d).map_err(|e| format!("gateway certificate: {}", chain(&e)))?);
+        }
+        let mut b = builder().tls_certs_only(certs);
+        if let Some(id) = identity {
+            b = b.identity(
+                reqwest::Identity::from_pem(id.bundle().as_bytes()).map_err(|e| format!("panel client certificate: {}", chain(&e)))?,
+            );
+        }
+        self.http = Some(b.build().map_err(|e| chain(&e))?);
+        Ok(self)
     }
 
     /// Adds a Cloudflare Access service token (for an API published through
@@ -211,12 +260,7 @@ impl GateClient {
 
     /// A client with an optional fallback. The bearer token goes to both.
     pub fn with_endpoints(primary: Endpoint, fallback: Option<Endpoint>, token: Option<String>) -> Result<Self, GateError> {
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(10))
-            .connect_timeout(Duration::from_secs(5))
-            // never follow a redirect off the endpoint (the token would go along)
-            .redirect(reqwest::redirect::Policy::none())
-            .build()?;
+        let http = builder().build()?;
         Ok(Self { primary, fallback, token, http, state: Arc::default() })
     }
 
@@ -249,7 +293,7 @@ impl GateClient {
             match self.call_at(&self.primary, rpc, req).await {
                 Err(GateError::Transport(e)) if self.fallback.is_some() => {
                     if let Ok(mut g) = self.state.primary_down.lock() {
-                        *g = Some(chain(&e));
+                        *g = Some(explain(&e));
                     }
                 }
                 r => {
@@ -267,15 +311,17 @@ impl GateClient {
         match r {
             Err(GateError::Transport(e)) => Err(GateError::BothUnreachable {
                 primary: self.primary_error().unwrap_or_default(),
-                fallback: chain(&e),
+                fallback: explain(&e),
             }),
             r => r,
         }
     }
 
     async fn call_at<Req: Serialize, Resp: DeserializeOwned>(&self, ep: &Endpoint, rpc: &str, req: &Req) -> Result<Resp, GateError> {
-        let mut rb = self
+        let mut rb = ep
             .http
+            .as_ref()
+            .unwrap_or(&self.http)
             .post(format!("{}/{SERVICE}/{rpc}", ep.base))
             .header("Content-Type", "application/json")
             .header("Connect-Protocol-Version", "1")
@@ -329,6 +375,28 @@ impl GateClient {
         let req = ApplyRequest { merge_patch: patch.to_string(), if_match, persist };
         self.call("ApplyConfig", &req).await
     }
+}
+
+/// Trust on first use, confirmed by an admin: connects to `url` without
+/// checking the certificate (presenting `identity` if given) and returns the
+/// certificate the server presented, as PEM. Nothing is sent but a GET of
+/// the URL, so no token leaves the panel; the admin compares the fingerprint
+/// with the one the gateway's setup script printed before saving it.
+pub async fn fetch_certificate(url: &str, identity: Option<&tls::ClientIdentity>) -> Result<String, String> {
+    if !url.starts_with("https://") {
+        return Err("only an https:// URL has a certificate to fetch".into());
+    }
+    let mut b = builder().tls_danger_accept_invalid_certs(true).tls_info(true);
+    if let Some(id) = identity {
+        b = b.identity(reqwest::Identity::from_pem(id.bundle().as_bytes()).map_err(|e| chain(&e))?);
+    }
+    let resp = b.build().map_err(|e| chain(&e))?.get(url).send().await.map_err(|e| explain(&e))?;
+    let der = resp
+        .extensions()
+        .get::<reqwest::tls::TlsInfo>()
+        .and_then(|t| t.peer_certificate())
+        .ok_or("the server presented no certificate")?;
+    Ok(tls::der_to_pem(der))
 }
 
 #[cfg(test)]
