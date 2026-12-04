@@ -75,7 +75,7 @@ Install Tailscale on the panel's host (not in the container) and join it with a 
 
 ## 1. Gateways
 
-For each gateway host, copy [`gate/`](gate/) and:
+The step-by-step gateway guide, including authentication on each channel, verification and credential rotation, is [`gate/README.md`](gate/README.md). In short, for each gateway host, copy [`gate/`](gate/) and:
 
 1. **Choose the role.**
    - `ingress.yml` for gateways players connect to. Your edge DNS records point at these.
