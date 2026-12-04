@@ -45,7 +45,7 @@ You need:
 - a Cloudflare zone;
 - Docker on the machine where you build the archive.
 
-1. **Build the extension archive:**
+1. **Get the extension archive:** download `dev_felix920506_gaterouting.c7s.zip` from the [latest release](https://github.com/felix920506/gate-calagopus-integration/releases/latest), or build it:
 
    ```sh
    git clone https://github.com/felix920506/gate-calagopus-integration
@@ -53,8 +53,8 @@ You need:
    scripts/package-extension.py   # -> dist/dev_felix920506_gaterouting.c7s.zip
    ```
 
-   This needs only Python 3.11+, and the panel does the compiling.
-2. **Set up the gateway hosts** from [`deploy/gate/`](deploy/gate/). There are templates for ingress and inner gateways. Gate's API has no authentication of its own, so a Caddy front checks a bearer token on every channel: the tailnet or a LAN (mutual TLS, set up with [`deploy/gate/lan-tls.sh`](deploy/gate/lan-tls.sh)), and optionally a Cloudflare Tunnel ([`deploy/cloudflare/gate-api-tunnel.sh`](deploy/cloudflare/gate-api-tunnel.sh) sets it up) or a public HTTPS port.
+   This needs only Python 3.11+, and the panel does the compiling. The archive is source, so the same file works on x64 and Arm64 panels; CI builds it into the panel on both on every push.
+2. **Set up the gateway hosts** from [`deploy/gate/`](deploy/gate/), following [its guide](deploy/gate/README.md). There are templates for ingress and inner gateways. Gate's API has no authentication of its own, so a Caddy front checks a bearer token on every channel: the tailnet or a LAN (mutual TLS, set up with [`deploy/gate/lan-tls.sh`](deploy/gate/lan-tls.sh)), and optionally a Cloudflare Tunnel ([`deploy/cloudflare/gate-api-tunnel.sh`](deploy/cloudflare/gate-api-tunnel.sh) sets it up) or a public HTTPS port.
 3. **Back up the panel database,** then upload the archive under **Admin → Extensions**. The panel compiles it in the background (a few minutes) and restarts onto the new binary.
 4. **Configure** under Admin → Extensions → Gate Routing → Configure:
    1. settings and the Cloudflare token;
@@ -99,6 +99,7 @@ All builds run in Docker, so no local Rust or Node toolchain is needed.
 | Open every page in Chromium and take screenshots (run after `ext-e2e`) | `lab/ui-smoke.sh` |
 | Run the gatectl end-to-end checks | `lab/e2e.sh` |
 | Fast extension compile loop | `scripts/ext-dev-build.sh` |
+| Install the archive into a fresh heavy-image container and build the panel with it, as the panel does on upload (what CI runs on x64 and Arm64) | `scripts/ext-build-check.sh` |
 | Server transfers through the panel's real completion endpoint (run after `demo.sh`) | `lab/transfer-check.sh` |
 | A real Calagopus Wings node: create, install, route, stop, exclude and delete a real Minecraft server (run after `ext-e2e`; downloads the server jar) | `lab/wings-check.sh` |
 | The LAN channel on a Docker LAN, using the gateway kit from `deploy/gate` unchanged (run after `ext-e2e`) | `lab/lan-check.sh` |

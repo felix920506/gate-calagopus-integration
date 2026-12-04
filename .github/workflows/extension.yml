@@ -1,0 +1,109 @@
+name: Extension
+
+# Builds the extension archive (.c7s.zip), the package an admin uploads under
+# Admin -> Extensions. The archive is source: the panel compiles it on
+# install, so one archive serves x64 and Arm64 panels. To prove that, every
+# run installs it into the official heavy image on an x64 and an Arm64 runner
+# and builds the panel with it, as the panel itself does.
+# A tag vX.Y.Z (matching the version in extension/backend/Cargo.toml)
+# publishes the archive as a GitHub release.
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      panel_image:
+        description: Heavy panel image to build against
+        default: calagopus/panel:1.2.11-heavy
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  PANEL_IMAGE: ${{ inputs.panel_image || 'calagopus/panel:1.2.11-heavy' }}
+  ARCHIVE: dev_felix920506_gaterouting.c7s.zip
+
+jobs:
+  package:
+    name: Package
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the archive
+        run: python3 scripts/package-extension.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: extension
+          path: dist/${{ env.ARCHIVE }}
+          if-no-files-found: error
+
+  test:
+    name: Unit tests
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --workspace --locked
+
+  build:
+    name: Build into the panel (${{ matrix.arch }})
+    needs: package
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: extension
+          path: dist
+      - name: Free disk space for the heavy image
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          df -h /
+      - name: Pull ${{ env.PANEL_IMAGE }}
+        run: docker pull -q "$PANEL_IMAGE"
+      - name: Install and build
+        run: scripts/ext-build-check.sh "dist/$ARCHIVE" "$PANEL_IMAGE"
+
+  release:
+    name: Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build, test]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: extension
+          path: dist
+      - name: Check the tag matches the extension version
+        run: |
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("extension/backend/Cargo.toml","rb"))["package"]["version"])')
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match the extension version $version (extension/backend/Cargo.toml)"
+            exit 1
+          fi
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" "dist/$ARCHIVE" \
+            --title "Gate Routing $GITHUB_REF_NAME" --generate-notes \
+            --notes "Upload \`$ARCHIVE\` under Admin → Extensions (Calagopus 1.2.11 or newer, heavy image). The same archive works on x64 and Arm64 panels. See INSTALL.md."

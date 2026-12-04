@@ -23,7 +23,9 @@ Every path ends the same way. Gateways join in **observe** mode, so the panel on
   A Cloudflare Tunnel or a public HTTPS port can also serve as an optional fallback.
 - **Build machine:** Python 3.11+. The panel does the compiling.
 
-## Build the archive (all paths)
+## Get the archive (all paths)
+
+Download `dev_felix920506_gaterouting.c7s.zip` from the [latest release](https://github.com/felix920506/gate-calagopus-integration/releases/latest). It is the same file for x64 and Arm64 panels: the panel compiles it on upload. Or build it yourself (Python 3.11+):
 
 ```sh
 git clone https://github.com/felix920506/gate-calagopus-integration
@@ -37,7 +39,7 @@ scripts/package-extension.py      # -> dist/dev_felix920506_gaterouting.c7s.zip
 
 ### A1. Set up each gateway host
 
-On each gateway host:
+The full gateway guide, with how the panel authenticates on each channel and how to check it, is [`deploy/gate/README.md`](deploy/gate/README.md). The short version, on each gateway host:
 
 ```sh
 sudo mkdir -p /opt/gate && sudo cp -r deploy/gate/. /opt/gate/ && cd /opt/gate
