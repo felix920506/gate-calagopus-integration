@@ -25,6 +25,45 @@ pub struct GatewayMemory {
     pub detected: Option<Detected>,
     /// Hostnames the gateway was last known to carry.
     pub hosts: BTreeSet<String>,
+    /// The route it carried for each of them, so a later pass can tell
+    /// whether that route still serves the hostname while the gateway is
+    /// unreachable (absent in memory written by older versions).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routes: Option<BTreeMap<String, LiteRoute>>,
+}
+
+/// Per gateway: the hostnames it carries with a route that serves the
+/// current plan, and that route.
+pub type Carried = BTreeMap<String, BTreeMap<String, LiteRoute>>;
+
+/// Whether `live` (a gateway's route for a hostname) serves what `want`
+/// (the route the plan renders for it there) asks for: the same options and
+/// fallback, and backends that are among the wanted ones. A hop route may
+/// list fewer next hops than wanted (some not ready yet); a route left from
+/// before an allocation or suspension change does not count.
+pub fn route_serves(live: &LiteRoute, want: &LiteRoute) -> bool {
+    let (mut l, mut w) = (live.normalized(), want.normalized());
+    let backends_ok = !l.backend.is_empty()
+        && l.backend.iter().all(|b| w.backend.iter().any(|x| x.trim().eq_ignore_ascii_case(b.trim())));
+    for r in [&mut l, &mut w] {
+        r.host.clear();
+        r.backend.clear();
+        r.strategy = None;
+    }
+    backends_ok && l == w
+}
+
+/// The hostnames in `routes` whose route serves the rendered one.
+fn serving(routes: &[LiteRoute], rendered: &BTreeMap<String, LiteRoute>) -> BTreeMap<String, LiteRoute> {
+    let mut out = BTreeMap::new();
+    for r in routes.iter().filter(|r| !r.is_catch_all()) {
+        for h in r.host.iter().map(|h| h.trim().to_ascii_lowercase()) {
+            if rendered.get(&h).is_some_and(|w| route_serves(r, w)) {
+                out.entry(h).or_insert_with(|| r.clone());
+            }
+        }
+    }
+    out
 }
 
 pub type Memory = BTreeMap<String, GatewayMemory>;
@@ -187,8 +226,8 @@ pub async fn apply_gateways(
     persist: bool,
     dry_run: bool,
     removal_limit: Option<usize>,
-) -> (BTreeMap<String, BTreeSet<String>>, BTreeMap<String, GatewayOutcome>) {
-    let mut applied: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+) -> (Carried, BTreeMap<String, GatewayOutcome>) {
+    let mut applied: Carried = BTreeMap::new();
     let mut outcomes = BTreeMap::new();
     let order: Vec<String> = topo_order(topo).into_iter().rev().collect();
     let invalid: BTreeSet<String> = plan
@@ -202,18 +241,32 @@ pub async fn apply_gateways(
     for name in order {
         let Some(g) = topo.gateway(&name) else { continue };
         let mut out = GatewayOutcome::default();
+        let rendered = plan.rendered.routes.get(&name).cloned().unwrap_or_default();
+        let wanted: BTreeMap<String, LiteRoute> = rendered
+            .iter()
+            .filter(|r| !r.is_catch_all())
+            .flat_map(|r| r.host.iter().map(move |h| (h.trim().to_ascii_lowercase(), r.clone())))
+            .collect();
         let Some(Ok(lv)) = live.get(&name) else {
             out.error = true;
             out.action = format!(
                 "unreachable, using last known routes: {}",
                 live.get(&name).and_then(|r| r.as_ref().err()).cloned().unwrap_or_default()
             );
-            applied.insert(name.clone(), memory.get(&name).map(|s| s.hosts.clone()).unwrap_or_default());
+            // what it last carried, if that still serves the plan; memory
+            // from older versions has names only and is taken as it is
+            let carried = match memory.get(&name) {
+                Some(GatewayMemory { routes: Some(routes), .. }) => {
+                    serving(&routes.values().cloned().collect::<Vec<_>>(), &wanted)
+                }
+                Some(m) => m.hosts.iter().filter_map(|h| wanted.get(h).map(|r| (h.clone(), r.clone()))).collect(),
+                None => BTreeMap::new(),
+            };
+            applied.insert(name.clone(), carried);
             outcomes.insert(name, out);
             continue;
         };
         let live_hosts = hosts(&lv.routes);
-        let rendered = plan.rendered.routes.get(&name).cloned().unwrap_or_default();
         let mut desired = Vec::with_capacity(rendered.len());
         for r in rendered {
             if r.is_catch_all() {
@@ -227,7 +280,7 @@ pub async fn apply_gateways(
             };
             let ready: Vec<&String> = hops
                 .iter()
-                .filter(|n| applied.get(*n).map(|s| s.contains(&h)).unwrap_or(false))
+                .filter(|n| applied.get(*n).map(|s| s.contains_key(&h)).unwrap_or(false))
                 .collect();
             if ready.is_empty() {
                 out.deferred.push(h.clone());
@@ -281,39 +334,51 @@ pub async fn apply_gateways(
             } else {
                 "observe: differs (not applied)".into()
             };
-            applied.insert(name.clone(), live_hosts);
+            applied.insert(name.clone(), serving(&lv.routes, &wanted));
             outcomes.insert(name, out);
             continue;
         }
+        // a deferred hostname keeps its old route, which is not known to work
+        let carried_desired = |d: &[LiteRoute], out: &GatewayOutcome| {
+            let mut c = serving(d, &wanted);
+            for h in &out.deferred {
+                c.remove(h);
+            }
+            c
+        };
         if routes_equivalent(&lv.routes, &desired) {
             out.action = "unchanged".into();
-            applied.insert(name.clone(), hosts(&desired));
+            applied.insert(name.clone(), carried_desired(&desired, &out));
             outcomes.insert(name, out);
             continue;
         }
         if dry_run {
             out.action = "would apply".into();
-            applied.insert(name.clone(), hosts(&desired));
+            applied.insert(name.clone(), carried_desired(&desired, &out));
             outcomes.insert(name, out);
             continue;
         }
         let Some(client) = clients.get(&name) else { continue };
-        let mut result = client.apply_routes(&desired, &lv.config_version, persist).await;
-        if let Err(GateError::StaleVersion) = result {
-            if let Ok(snap) = client.get_config().await {
-                result = client.apply_routes(&desired, &snap.version, persist).await;
-            }
-        }
+        // The routes were planned against `lv`. If the gateway's config
+        // changed since (someone edited it), nothing is applied: retrying the
+        // same list on the new version could drop routes added meanwhile
+        // without the removal limit seeing them. The next pass re-plans.
+        let result = client.apply_routes(&desired, &lv.config_version, persist).await;
         match result {
+            Err(GateError::StaleVersion) => {
+                out.error = true;
+                out.action = "not applied: the gateway's config changed during the pass; the next pass re-plans".into();
+                applied.insert(name.clone(), serving(&lv.routes, &wanted));
+            }
             Ok(res) => {
                 out.action = format!("applied ({} routes)", desired.len());
                 out.warnings = res.warnings;
-                applied.insert(name.clone(), hosts(&desired));
+                applied.insert(name.clone(), carried_desired(&desired, &out));
             }
             Err(e) => {
                 out.error = true;
                 out.action = format!("error: {}", client.describe(&e));
-                applied.insert(name.clone(), live_hosts);
+                applied.insert(name.clone(), serving(&lv.routes, &wanted));
             }
         }
         outcomes.insert(name, out);
@@ -325,7 +390,7 @@ pub async fn apply_gateways(
 /// edge target is managed and carries it. Because a hop route is only added
 /// once at least one next hop carries the hostname (and so on down to the
 /// last hop), an ingress gateway carrying it implies a working path.
-pub fn live_hostnames(topo: &Topology, plan: &Plan, applied: &BTreeMap<String, BTreeSet<String>>) -> BTreeSet<String> {
+pub fn live_hostnames(topo: &Topology, plan: &Plan, applied: &Carried) -> BTreeSet<String> {
     plan.rendered
         .hostnames
         .iter()
@@ -333,7 +398,7 @@ pub fn live_hostnames(topo: &Topology, plan: &Plan, applied: &BTreeMap<String, B
         .filter(|h| {
             h.ingress.iter().all(|c| {
                 topo.gateway(c).map(|g| g.mode == GatewayMode::Managed).unwrap_or(false)
-                    && applied.get(c).map(|s| s.contains(&h.hostname)).unwrap_or(false)
+                    && applied.get(c).map(|s| s.contains_key(&h.hostname)).unwrap_or(false)
             })
         })
         .map(|h| h.hostname.clone())
@@ -521,12 +586,14 @@ pub async fn dns_phase(
 }
 
 /// Updates memory with what was learned this pass (only for reachable gateways).
-pub fn remember(memory: &mut Memory, topo: &Topology, live: &LiveMap, applied: &BTreeMap<String, BTreeSet<String>>) {
+pub fn remember(memory: &mut Memory, topo: &Topology, live: &LiveMap, applied: &Carried) {
     for g in &topo.gateways {
         if let Some(Ok(_)) = live.get(&g.name) {
             let e = memory.entry(g.name.clone()).or_default();
             e.detected = g.detected.clone();
-            e.hosts = applied.get(&g.name).cloned().unwrap_or_default();
+            let carried = applied.get(&g.name).cloned().unwrap_or_default();
+            e.hosts = carried.keys().cloned().collect();
+            e.routes = Some(carried);
         }
     }
     memory.retain(|name, _| topo.gateway(name).is_some());
@@ -591,4 +658,50 @@ pub async fn sync(topo: &mut Topology, memory: &mut Memory, input: SyncInput<'_>
         report.held.extend(report.dns.held.iter().cloned());
     }
     (report, live)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn r(host: &str, backend: &[&str]) -> LiteRoute {
+        serde_json::from_value(serde_json::json!({"host": [host], "backend": backend})).unwrap()
+    }
+
+    #[test]
+    fn a_route_serves_only_the_current_destination() {
+        let want = r("a.example.com", &["10.0.0.1:25565"]);
+        assert!(route_serves(&r("A.example.com", &["10.0.0.1:25565"]), &want));
+        // allocation changed since: the old backend does not serve
+        assert!(!route_serves(&r("a.example.com", &["10.0.0.9:25565"]), &want));
+        // suspended (fallback MOTD) vs not
+        let mut susp = want.clone();
+        susp.fallback = Some(gate_routing_core::route::Fallback { motd: Some("suspended".into()), ..Default::default() });
+        assert!(!route_serves(&want, &susp));
+        // options matter
+        let mut pp = want.clone();
+        pp.proxy_protocol = true;
+        assert!(!route_serves(&want, &pp));
+        // a hop route with some of the wanted next hops serves
+        let hops = r("a.example.com", &["10.20.0.21:25565", "10.20.0.22:25565"]);
+        assert!(route_serves(&r("a.example.com", &["10.20.0.22:25565"]), &hops));
+        assert!(!route_serves(&r("a.example.com", &[]), &hops));
+    }
+
+    #[test]
+    fn serving_picks_matching_hosts() {
+        let wanted = BTreeMap::from([
+            ("a.example.com".to_string(), r("a.example.com", &["10.0.0.1:1"])),
+            ("b.example.com".to_string(), r("b.example.com", &["10.0.0.2:1"])),
+        ]);
+        let live = vec![r("a.example.com", &["10.0.0.1:1"]), r("b.example.com", &["10.0.0.3:1"]), r("*", &["127.0.0.1:1"])];
+        let s = serving(&live, &wanted);
+        assert_eq!(s.keys().cloned().collect::<Vec<_>>(), vec!["a.example.com".to_string()]);
+    }
+
+    #[test]
+    fn memory_from_older_versions_still_loads() {
+        let m: GatewayMemory = serde_json::from_str(r#"{"detected":null,"hosts":["a.example.com"]}"#).unwrap();
+        assert!(m.routes.is_none());
+    }
 }

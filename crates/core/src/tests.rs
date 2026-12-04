@@ -75,6 +75,7 @@ fn panel() -> PanelSnapshot {
                 allocations: vec![alloc],
                 suspended: false,
                 status: None,
+                routing_excluded: None,
             },
         );
     }
@@ -301,4 +302,40 @@ fn import_resolves_hostname_backends() {
 
 fn hostname_id(hostname: &str) -> Uuid {
     Uuid::new_v5(&Uuid::from_u128(0x6a4f_0c7e_3b1d_4e7a_9c2f_5d8b_1e3a_7c90), hostname.as_bytes())
+}
+
+#[test]
+fn admin_exclusion_makes_hostnames_unroutable() {
+    let t = topo();
+    let mut p = panel();
+    p.servers.get_mut(&S_SURV).unwrap().routing_excluded = Some("excluded from hostname routing by an admin (set on this server)".into());
+    let r = render(&t, &p, &RenderSettings::default());
+    assert!(matches!(&r.plan("survival.play.example.com").unwrap().state, HostnameState::Unroutable(m) if m.contains("by an admin")));
+    // no route anywhere, but the zone is kept (DNS keeps, does not delete, the record)
+    assert!(r.routes.values().flatten().all(|x| x.host != ["survival.play.example.com"]));
+    assert!(r.plan("survival.play.example.com").unwrap().zone.is_some());
+
+    // import: a live route to an excluded server is blocked, not adopted
+    let live_r = render(&t, &panel(), &RenderSettings::default());
+    let live: Vec<GatewayRoutes> = live_r.routes.iter().map(|(g, routes)| GatewayRoutes { gateway: g, routes }).collect();
+    let mut bare = t.clone();
+    bare.hostnames.clear();
+    let plan = classify(&bare, &p, &live, &|_| vec![]);
+    assert!(plan.skipped.iter().any(|s| s.host == "survival.play.example.com" && matches!(s.kind, SkipKind::Blocked) && s.reason.contains("by an admin")), "{:#?}", plan.skipped);
+    assert!(!plan.hostnames.iter().any(|h| h.hostname == "survival.play.example.com"));
+}
+
+#[test]
+fn import_never_guesses_between_servers_sharing_an_address() {
+    let t = topo();
+    let mut p = panel();
+    // a second node with the same private address and port as survival's
+    let (node2, a2, s2) = (Uuid::from_u128(0x2f), Uuid::from_u128(0x3f), Uuid::from_u128(0x4f));
+    p.nodes.insert(node2, Node { uuid: node2, name: "fra-2".into(), location: LOC_FRA, gate_backend_host: None });
+    p.allocations.insert(a2, Allocation { uuid: a2, node: node2, ip: "10.30.0.101".parse().unwrap(), ip_alias: None, port: 25565 });
+    p.servers.insert(s2, Server { uuid: s2, uuid_short: "0000aa4f".into(), name: "twin".into(), node: node2, primary_allocation: Some(a2), allocations: vec![a2], suspended: false, status: None, routing_excluded: None });
+    let routes = vec![LiteRoute::new("x.play.example.com", "10.30.0.101:25565")];
+    let live = vec![GatewayRoutes { gateway: "gw-fra-a", routes: &routes }];
+    let plan = classify(&t, &p, &live, &|_| vec![]);
+    assert!(plan.skipped.iter().any(|s| s.host == "x.play.example.com" && matches!(s.kind, SkipKind::Blocked) && s.reason.contains("2 server")), "{:#?}", plan.skipped);
 }

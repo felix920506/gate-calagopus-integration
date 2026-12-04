@@ -22,7 +22,7 @@
 | D13 | Imported hostnames that use **A/AAAA records are converted to a CNAME** to their edge target. |
 | D14 | **Gateways may only forward to `proxy`-mode gateways.** A link into a `direct` gateway is rejected, because every player would then appear to come from the upstream gateway's IP. So `direct` gateways are ingress-only and `proxy` gateways are inner-only, and every gateway-to-gateway hop carries the client IP in a PROXY header. |
 | D15 | **Control channels:** the panel reaches each gateway's API over a **tailnet** (Tailscale or Headscale) by default, with an optional **HTTPS fallback** (a Cloudflare Tunnel behind Access, or a public port). The fallback is used only when the primary cannot be reached. Gate's API always sits behind Caddy on the gateway, which checks a bearer token on every channel. See §19. |
-| D16 | **Only Minecraft Java servers get hostnames.** Each egg is classified automatically from what the panel stores about it, and admins can override the result per egg and per server. Excluded servers are not queued, never get a generated hostname, and cannot be assigned one. Hostnames they already have keep routing and are flagged. See §20. |
+| D16 | **Only Minecraft Java servers get hostnames.** Each egg is classified automatically from what the panel stores about it, and admins can override the result per egg and per server. Excluded servers are not queued, never get a generated hostname, and cannot be assigned one. Hostnames they already have are flagged; they keep routing while the exclusion comes from detection alone, and stop routing (records kept) once an admin excludes the server or its egg (§23). See §20. |
 | D17 | **LAN control channel:** when the panel and a gateway share a private network, the primary channel may be HTTPS on the LAN with **self-signed certificates and no CA**. The panel pins the gateway's certificate(s), and the gateway's Caddy accepts only the panel's client certificate(s) (mutual TLS). Each trust list holds several certificates, so either side rotates without an outage. See §21. |
 | D18 | **Fallbacks can be switched off** panel-wide per kind (Cloudflare Tunnel, public HTTPS) and per gateway, keeping their configuration. On the gateway, every optional entry point (LAN, tunnel, public HTTPS) is a file in `enabled/`, so a gateway without a fallback exposes only its primary. See §22. |
 
@@ -684,7 +684,7 @@ A Calagopus panel hosts whatever its eggs describe: Bedrock servers, Rust, Terra
 | 1 | Nest or egg name contains a Bedrock name (`bedrock`, `pocketmine`, `nukkit`, `geyser`, `bds`, `endstone`, `liteloader`, `levilamina`, `dragonfly`) | excluded. This rule runs first, because Nukkit and Geyser standalone run on Java images. |
 | 2 | `features` contains `eula` or `java_version`, which the Pterodactyl and Pelican Minecraft eggs carry and which drive the panel's own EULA and Java-version prompts | routed |
 | 3 | `config_startup.done` contains `For help, type`, the vanilla, Paper and Forge "server ready" line | routed |
-| 4 | Egg name contains a Java server or proxy name (Paper, Spigot, Purpur, Folia, Fabric, Forge, NeoForge, Quilt, Velocity, BungeeCord, Waterfall, …) | routed |
+| 4 | A word of the egg name starts with a Java server or proxy name (Paper, Spigot, Purpur, Folia, Fabric, Forge, NeoForge, Quilt, Velocity, BungeeCord, Waterfall, …), and the nest or the egg name says Minecraft (§23: "Paperless-ngx" and "Forgejo" alone are not Minecraft) | routed |
 | 5 | A Java image (`java`, `temurin`, `graalvm`, …), or a `-jar` startup command, in a nest named Minecraft | routed |
 | 6 | Anything else | excluded: "no sign of a Minecraft Java server in the egg" |
 
@@ -701,7 +701,7 @@ Java proxies count as Java: Gate can forward to a Velocity or BungeeCord server 
   - `expire_pending` never generates a hostname for them;
   - `POST hostnames` and `pending/{id}/generate` refuse them, giving the reason;
   - the user page says players use the address and port.
-- **Existing hostnames stay:** they were set by an admin or an import, so excluding a server does not delete routes or DNS records. They are flagged ("server excluded") on the admin pages instead.
+- **Existing hostnames stay:** they were set by an admin or an import, so excluding a server never deletes them or their DNS records. They are flagged ("server excluded") on the admin pages. While the exclusion comes from detection only, they keep routing (detection may be wrong about an egg that has always worked); an admin's exclusion of the server or its egg makes them unroutable: routes removed, record kept (§23).
 - **Changes:** when an admin changes an override, or a server's egg is changed (the panel's `UpdateServerOptions.egg_uuid`, handled in the update hook in the same transaction), the affected servers are re-decided:
   - a server that became excluded leaves the pending queue;
   - a server that became routed and has no hostname joins it with no deadline, so nothing is generated without an admin.
@@ -800,3 +800,28 @@ Some operators don't want the panel's API traffic to pass through Cloudflare at 
   - with the file removed, nothing listens on 8445 (curl exit 7); copied back, it answers again;
   - the live fallback still carries a pass when the tailnet entry point is blocked;
   - with the gateway's fallback switched off in the panel, that pass reports only the tailnet error.
+
+## 23. Outside review and real-node tests (2026-12-04)
+
+Two outside reviews (GPT 6.1 Sol and Grok 4.7, static, given the code but not this study's conclusions) and three new lab checks before a production trial.
+
+### Review findings and what changed
+
+| # | Finding | Change |
+|---|---|---|
+| R1 | An admin's exclusion (D16) left a server's existing hostnames routing, so "exclude" did not mean "never routed"; import could also adopt a hostname onto an excluded server. | An exclusion set by an admin (on the server or its egg) now makes the server's hostnames unroutable: routes removed, DNS record kept, reason shown. Import blocks such rows. Exclusion by detection alone still keeps existing hostnames routing (flagged), because detection may be wrong about an egg that has always worked. |
+| R2 | A gateway counted as carrying a hostname if the name was in its routes, whatever the route pointed at. After a failed apply (allocation change, suspension), an upstream gateway could keep hopping to a stale route. | `gate_sync` now counts a hostname as carried only if the gateway's route serves the current plan (`route_serves`: same options and fallback, backends among the wanted ones). Applies to failed, observe-mode and unreachable gateways; for unreachable ones the route is remembered per hostname (`gate_gateways.known_routes`). Deferred hostnames no longer count either. |
+| R3 | After a `StaleVersion` answer (the gateway's config changed between probe and apply), the pass retried the same route list on the new version, which could drop routes added meanwhile without the removal limit seeing them. | No retry: the gateway reports "config changed during the pass" and the next pass re-plans. |
+| R4 | Import adopted, or converted, a record at the name even when another installation's tag was on it. | Any record tagged `calagopus-gate:` by another installation is a conflict, never adopted or converted. |
+| R5 | Import indexed allocations by address and port with one entry per key, so two nodes with the same private address made the result depend on hash order. | Every candidate is kept; a backend that matches allocations of more than one server blocks the row with the reason. |
+| R6 | Switching a gateway to observe (the "stop" action) did not wait for a pass already running, which could still write the old plan to it. | Switching mode, deleting a gateway and saving settings (fallback switches) wait for a running pass and hold off the next one while they commit (`reconciler::hold_passes`). |
+| R7 | Detection routed eggs whose names merely contain a Java product name ("Paperless-ngx", "Forgejo"). | Rule 4 needs a word starting with the name and a Minecraft context (nest or egg name). |
+| R8 | `lan-tls.sh trust-panel panel-client.pem`, as documented, looked for the file inside `lan/`. | File arguments are resolved against the caller's directory. `lab/lan-check.sh` runs the documented command. |
+| R9 | The certificate "fetch" sent an HTTPS GET to the URL with verification off, an SSRF-shaped request. | A bare TLS handshake (rustls, no client certificate, no HTTP); a unit test proves the server receives no bytes. |
+| R10 | Moving a hostname to another edge target is not make-before-break. | Documented as a known limit in the runbook: players with the old CNAME cached hit the old gateways' catch-all for up to the TTL. |
+
+### Real-node and LAN tests
+
+- `lab/wings-check.sh` (30 checks): a real Calagopus Wings 1.2.11 node on the host's Docker, created through the panel's admin API. The panel creates, installs (Mojang's server jar), starts, stops and deletes servers on it. A vanilla 1.21.4 server is routed through gw-in-1/gw-in-2 → FRA inner gateways and answers a status ping with its own MOTD; a Java bot in a "Generic" nest is created on the same node and stays excluded; an admin exclusion removes and restores the route; deleting the server removes its container, hostname, route and record.
+- `lab/lan-check.sh` (25 checks): the gateway kit from `deploy/gate` unchanged (compose, Caddyfile, `lan-https.caddy`, `lan-tls.sh`, `nftables.conf`), on a Docker LAN with the panel, following INSTALL.md. Covers trust both ways, the fetched certificate matching the file, probing and applying over mutual TLS, a player routed through it, the kit's firewall stopping other LAN hosts, a missing or self-made client certificate refused at the handshake, Gate's API and the tailnet port unreachable from the LAN, Caddy and panel restarts, and the client key stored encrypted.
+- Headscale was not tried: it replaces only the coordination server, and the gateways and the panel host run the same Tailscale client.

@@ -135,6 +135,23 @@ pub fn cloudflare(token: &str, general: &settings::GeneralSettings) -> Option<Cl
         .ok()
 }
 
+/// Held while an admin change that must not race a pass is written (a
+/// gateway switched to observe, deleted, settings such as the fallback
+/// switches): waits for a running pass to finish and keeps the next one from
+/// starting until it is dropped, so the change is never overtaken by a pass
+/// that loaded the old state. Never run a pass while holding it.
+pub struct PassHold {
+    _guard: tokio::sync::MutexGuard<'static, ()>,
+    _tx: sqlx::Transaction<'static, sqlx::Postgres>,
+}
+
+pub async fn hold_passes(state: &State) -> Result<PassHold, anyhow::Error> {
+    let guard = PASS.lock().await;
+    let mut tx = state.database.write().begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('dev.felix920506.gaterouting:pass'))").execute(&mut *tx).await?;
+    Ok(PassHold { _guard: guard, _tx: tx })
+}
+
 /// Runs one pass. With `dry_run`, nothing is written to gateways, DNS or the
 /// database (pending hostnames are not generated either).
 ///
@@ -201,6 +218,7 @@ async fn pass(state: &State, mode: Mode) -> Result<SyncReport, anyhow::Error> {
         let detected = loaded.topo.gateway(&g.name).and_then(|x| x.detected.clone());
         let hosts: Vec<String> =
             loaded.memory.get(&g.name).map(|m| m.hosts.iter().cloned().collect()).unwrap_or_default();
+        let routes = loaded.memory.get(&g.name).and_then(|m| m.routes.as_ref()).and_then(|r| serde_json::to_value(r).ok());
         let error = match (live.get(&g.name), report.gateways.get(&g.name)) {
             (Some(Err(e)), _) => Some(e.clone()),
             (_, Some(o)) if o.error => Some(o.action.clone()),
@@ -222,13 +240,14 @@ async fn pass(state: &State, mode: Mode) -> Result<SyncReport, anyhow::Error> {
         }
         sqlx::query(
             "UPDATE gate_gateways SET detected = COALESCE($2, detected), known_hosts = $3, last_sync_at = now(), last_error = $4, \
-             api_channel = $5 WHERE uuid = $1",
+             api_channel = $5, known_routes = COALESCE($6, known_routes) WHERE uuid = $1",
         )
         .bind(g.uuid)
         .bind(detected.map(|d| serde_json::to_value(d).unwrap_or_default()))
         .bind(&hosts)
         .bind(error)
         .bind(channel)
+        .bind(routes)
         .execute(db)
         .await?;
     }

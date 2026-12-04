@@ -56,6 +56,7 @@ pub struct GatewayRow {
     pub mode: String,
     pub detected: Option<serde_json::Value>,
     pub known_hosts: Vec<String>,
+    pub known_routes: Option<serde_json::Value>,
     pub last_sync_at: Option<chrono::DateTime<chrono::Utc>>,
     pub last_error: Option<String>,
 }
@@ -63,7 +64,7 @@ pub struct GatewayRow {
 pub async fn gateways(db: &PgPool) -> Result<Vec<GatewayRow>, sqlx::Error> {
     let rows = sqlx::query(
         "SELECT uuid, name, api_url, api_token, api_fallback_url, access_client_id, access_client_secret, api_channel, lan_certs, fallback_enabled, \
-         upstream_address, egress_ips, reach_mode, mode, detected, known_hosts, last_sync_at, last_error \
+         upstream_address, egress_ips, reach_mode, mode, detected, known_hosts, known_routes, last_sync_at, last_error \
          FROM gate_gateways ORDER BY name",
     )
     .fetch_all(db)
@@ -104,6 +105,7 @@ pub async fn gateways(db: &PgPool) -> Result<Vec<GatewayRow>, sqlx::Error> {
             mode: r.try_get("mode")?,
             detected: r.try_get("detected")?,
             known_hosts: r.try_get("known_hosts")?,
+            known_routes: r.try_get("known_routes")?,
             last_sync_at: r.try_get("last_sync_at")?,
             last_error: r.try_get("last_error")?,
         };
@@ -336,6 +338,7 @@ pub async fn panel_snapshot(db: &PgPool) -> Result<PanelSnapshot, anyhow::Error>
                 allocations: vec![],
                 suspended: r.try_get("suspended")?,
                 status: status.and_then(|s| serde_json::from_value(serde_json::Value::String(s)).ok()),
+                routing_excluded: None,
             },
         );
     }
@@ -343,6 +346,16 @@ pub async fn panel_snapshot(db: &PgPool) -> Result<PanelSnapshot, anyhow::Error>
         let s: Uuid = r.try_get("server_uuid")?;
         if let Some(srv) = snap.servers.get_mut(&s) {
             srv.allocations.push(r.try_get("allocation_uuid")?);
+        }
+    }
+    // admin exclusions (D16) make a server's hostnames unroutable;
+    // detection alone does not (it may be wrong about an egg)
+    let mut conn = db.acquire().await?;
+    for (s, d) in crate::kinds::decisions(&mut conn, None, None).await? {
+        if d.routing == gate_routing_core::kind::Routing::Exclude && d.source != gate_routing_core::kind::Source::Detected {
+            if let Some(srv) = snap.servers.get_mut(&s) {
+                srv.routing_excluded = Some(format!("excluded from hostname routing by an admin ({})", d.reason));
+            }
         }
     }
     Ok(snap)
@@ -378,7 +391,8 @@ pub async fn topology(db: &PgPool) -> Result<Loaded, anyhow::Error> {
             mode: if g.mode == "managed" { GatewayMode::Managed } else { GatewayMode::Observe },
             detected: detected.clone(),
         });
-        memory.insert(g.name.clone(), GatewayMemory { detected, hosts: g.known_hosts.iter().cloned().collect() });
+        let routes = g.known_routes.clone().and_then(|v| serde_json::from_value(v).ok());
+        memory.insert(g.name.clone(), GatewayMemory { detected, hosts: g.known_hosts.iter().cloned().collect(), routes });
     }
     for l in links(db).await? {
         if let (Some(from), Some(to)) = (name_of.get(&l.from_gateway), name_of.get(&l.to_gateway)) {

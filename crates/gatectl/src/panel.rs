@@ -84,6 +84,7 @@ async fn from_db(url: &str) -> Result<(PanelSnapshot, Locations)> {
                 allocations: vec![],
                 suspended: row.get(5),
                 status,
+                routing_excluded: None,
             },
         );
     }

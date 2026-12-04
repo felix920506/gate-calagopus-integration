@@ -158,6 +158,9 @@ async fn put_settings(
             return Err(bad("the Cloudflare API base must be an http(s) URL"));
         }
     }
+    // before the settings lock: a running pass reads the settings while
+    // holding the pass lock, so the other order could deadlock
+    let hold = reconciler::hold_passes(&state).await?;
     let mut s = state.settings.get_mut().await?;
     let ext: &mut settings::ExtensionSettingsData = s.find_mut_extension_settings()?;
     if let Some(t) = &data.cloudflare_api_token {
@@ -168,7 +171,8 @@ async fn put_settings(
         g.sync_interval_secs = g.sync_interval_secs.clamp(5, 3600);
         ext.general = g;
     }
-    s.save().await?;
+    s.save().await?; // releases the settings lock
+    drop(hold);
     activity
         .log("settings:extensions:update", json!({ "extension": crate::model::PACKAGE, "token_changed": data.cloudflare_api_token.is_some() }))
         .await;
@@ -360,11 +364,10 @@ struct FetchPayload {
 
 /// Fetches the certificate a gateway presents, for an admin to compare with
 /// what `lan-tls.sh` printed on the gateway. Nothing is stored.
-async fn lan_fetch(state: GetState, permissions: GetPermissionManager, shared::Payload(p): shared::Payload<FetchPayload>) -> ApiResponseResult {
+async fn lan_fetch(_state: GetState, permissions: GetPermissionManager, shared::Payload(p): shared::Payload<FetchPayload>) -> ApiResponseResult {
     permissions.has_admin_permission(INFRA)?;
     gate_client::check_api_url(&p.url).map_err(|e| bad(format!("url: {e}")))?;
-    let identity = lan::identity(&state).await?;
-    let pem = gate_client::fetch_certificate(&p.url, Some(&identity)).await.map_err(|e| bad(format!("cannot fetch the certificate: {e}")))?;
+    let pem = gate_client::fetch_certificate(&p.url).await.map_err(|e| bad(format!("cannot fetch the certificate: {e}")))?;
     let fingerprint = gate_client::tls::fingerprints(&pem).ok().and_then(|f| f.into_iter().next());
     ApiResponse::new_serialized(json!({ "pem": pem, "fingerprint": fingerprint })).ok()
 }
@@ -580,7 +583,9 @@ async fn delete_gateway(
     Path(id): Path<Uuid>,
 ) -> ApiResponseResult {
     permissions.has_admin_permission(INFRA)?;
+    let hold = reconciler::hold_passes(&state).await?;
     sqlx::query("DELETE FROM gate_gateways WHERE uuid = $1").bind(id).execute(state.database.write()).await.map_err(map_unique)?;
+    drop(hold);
     activity.log("gate-routing:gateway.delete", json!({ "uuid": id })).await;
     reconciler::kick();
     ApiResponse::new_serialized(json!({})).ok()
@@ -698,7 +703,10 @@ async fn set_gateway_mode(
             }
         }
     }
+    // once this returns, no pass that still sees the old mode is running
+    let hold = reconciler::hold_passes(&state).await?;
     sqlx::query("UPDATE gate_gateways SET mode = $2 WHERE uuid = $1").bind(id).bind(&p.mode).execute(state.database.write()).await?;
+    drop(hold);
     activity.log("gate-routing:gateway.mode", json!({ "uuid": id, "mode": p.mode })).await;
     reconciler::kick();
     ApiResponse::new_serialized(json!({})).ok()

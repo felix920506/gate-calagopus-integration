@@ -18,6 +18,9 @@
 # Each change reloads Caddy when it is running. Certificates are ECDSA P-256,
 # valid 10 years; fingerprints are SHA-256, as the panel shows them.
 set -euo pipefail
+# file arguments are relative to where the script was run, not to lan/
+abs() { case "$1" in -|/*) echo "$1" ;; *) echo "$PWD/$1" ;; esac; }
+[ "${1:-}" = trust-panel ] && [ $# -ge 2 ] && set -- "$1" "$(abs "$2")" "${@:3}"
 D=${LAN_TLS_DIR:-$PWD/lan}
 mkdir -p "$D"; cd "$D"; D=$PWD
 usage() { sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
@@ -89,7 +92,8 @@ case "$CMD" in
   trust-panel)
     [ $# -eq 1 ] || usage
     tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
-    if [ "$1" = - ]; then cat > "$tmp/in.pem"; else cat "$1" > "$tmp/in.pem"; fi
+    if [ "$1" = - ]; then cat > "$tmp/in.pem"
+    else [ -r "$1" ] || { echo "cannot read $1"; exit 1; }; cat "$1" > "$tmp/in.pem"; fi
     # split the input into single certificates and check each one
     awk -v d="$tmp" '/-----BEGIN CERTIFICATE-----/{n++; f=d"/c"n".pem"} f{print > f} /-----END CERTIFICATE-----/{f=""}' "$tmp/in.pem"
     ls "$tmp"/c*.pem >/dev/null 2>&1 || { echo "no PEM certificate in the input"; exit 1; }

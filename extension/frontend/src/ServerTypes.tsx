@@ -30,7 +30,8 @@ export default function ServerTypes() {
         Gate routes Minecraft Java servers and Java proxies only. Servers on eggs that are excluded are not queued for a
         hostname, never get a generated one, and cannot be assigned one. Each egg is classified from its features,
         startup message, name and images; override the result where it is wrong. A single server can also be overridden
-        on its Hostnames tab.
+        on its Hostnames tab. Hostnames a server already has keep routing while it is excluded only by detection; when
+        an admin excludes it (here or on the server), they stop routing and their DNS records are kept.
       </Text>
       {action.feedback}
       <LoadError error={eggs.error} />
@@ -83,7 +84,8 @@ export default function ServerTypes() {
                 {e.servers}
                 {e.routing === 'exclude' && e.servers_with_hostnames > 0 && (
                   <Text size='xs' c='orange'>
-                    {e.servers_with_hostnames} with hostnames (still routed)
+                    {e.servers_with_hostnames} with hostnames
+                    {e.override === 'exclude' ? ' (not routed, records kept)' : ' (still routed)'}
                   </Text>
                 )}
               </Table.Td>
@@ -130,8 +132,9 @@ export function ServerRouting({ server, info, onChange }: { server: string; info
       </Group>
       {d.routing === 'exclude' && info.hostnames > 0 && (
         <Alert color='orange'>
-          This server is excluded but still has {info.hostnames} hostname(s), which keep routing. Remove them if the
-          server is not a Minecraft Java server.
+          {d.source === 'detected'
+            ? `This server is detected as not Minecraft Java but has ${info.hostnames} hostname(s), which keep routing. Set routing to "Route" if that is right, or "Exclude" to stop them.`
+            : `This server is excluded, so its ${info.hostnames} hostname(s) do not route; their DNS records are kept. Remove them if they are no longer needed.`}
         </Alert>
       )}
     </Section>

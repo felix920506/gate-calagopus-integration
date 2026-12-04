@@ -73,6 +73,9 @@ enum Class {
 enum Backend {
     Alloc(Uuid /*server*/, Uuid /*alloc*/),
     Gateway(String),
+    /// The address belongs to allocations of more than one server (two
+    /// nodes with the same private address, say): never guessed.
+    Ambiguous(String),
     Unknown,
 }
 
@@ -100,8 +103,8 @@ pub fn classify(
 ) -> ImportPlan {
     let mut plan = ImportPlan::default();
 
-    // allocation lookup: (host, port) -> (server, allocation)
-    let mut alloc_index: BTreeMap<(String, u16), (Uuid, Uuid)> = BTreeMap::new();
+    // allocation lookup: (host, port) -> every (server, allocation) there
+    let mut alloc_index: BTreeMap<(String, u16), BTreeSet<(Uuid, Uuid)>> = BTreeMap::new();
     for s in panel.servers.values() {
         for a in &s.allocations {
             let Some(al) = panel.allocations.get(a) else { continue };
@@ -115,7 +118,7 @@ pub fn classify(
                 }
             }
             for k in keys {
-                alloc_index.insert((k, al.port), (s.uuid, *a));
+                alloc_index.entry((k, al.port)).or_default().insert((s.uuid, *a));
             }
         }
     }
@@ -130,17 +133,24 @@ pub fn classify(
             return Backend::Gateway(g.clone());
         }
         let Some((host, port)) = split_host_port(b) else { return Backend::Unknown };
-        if let Some((s, a)) = alloc_index.get(&(host.clone(), port)) {
-            return Backend::Alloc(*s, *a);
-        }
-        if host.parse::<IpAddr>().is_err() {
+        let mut found: BTreeSet<(Uuid, Uuid)> = alloc_index.get(&(host.clone(), port)).cloned().unwrap_or_default();
+        if found.is_empty() && host.parse::<IpAddr>().is_err() {
             for ip in resolve(&host) {
-                if let Some((s, a)) = alloc_index.get(&(ip.to_string(), port)) {
-                    return Backend::Alloc(*s, *a);
-                }
+                found.extend(alloc_index.get(&(ip.to_string(), port)).into_iter().flatten().copied());
             }
         }
-        Backend::Unknown
+        let servers: BTreeSet<Uuid> = found.iter().map(|(s, _)| *s).collect();
+        match (found.len(), servers.len()) {
+            (0, _) => Backend::Unknown,
+            (1, _) => {
+                let (s, a) = *found.iter().next().unwrap();
+                Backend::Alloc(s, a)
+            }
+            (_, n) => Backend::Ambiguous(format!(
+                "backend {b} matches allocations of {n} server(s) ({}); set the nodes' backend host to tell them apart",
+                found.iter().map(|(s, _)| s.to_string()).collect::<Vec<_>>().join(", ")
+            )),
+        }
     };
 
     // pass 1: per-gateway classification
@@ -181,6 +191,10 @@ pub fn classify(
                     continue;
                 }
                 let backends: Vec<Backend> = route.backend.iter().map(|b| classify_backend(b)).collect();
+                if let Some(why) = backends.iter().find_map(|b| match b { Backend::Ambiguous(w) => Some(w.clone()), _ => None }) {
+                    plan.skipped.push(SkippedRow { gateway: gw.into(), host: lhost.clone(), kind: SkipKind::Blocked, reason: why });
+                    continue;
+                }
                 let gws: Vec<String> = backends.iter().filter_map(|b| match b { Backend::Gateway(g) => Some(g.clone()), _ => None }).collect();
                 if !gws.is_empty() && gws.len() == backends.len() {
                     let mut problems = Vec::new();
@@ -304,6 +318,10 @@ pub fn classify(
             continue;
         }
         let Some((server_id, alloc_id, overrides)) = outcome else { continue };
+        if let Some(why) = panel.servers.get(&server_id).and_then(|s| s.routing_excluded.as_ref()) {
+            blocked(&mut plan, format!("routes to {}: {why}", panel.servers[&server_id].name));
+            continue;
+        }
 
         // edge target: exact gateway-set match, else the smallest superset
         let seen_set: BTreeSet<&String> = seen_on.iter().collect();

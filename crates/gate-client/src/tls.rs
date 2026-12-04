@@ -109,6 +109,77 @@ pub fn normalize_bundle(pem: &str) -> Result<String, String> {
         .collect())
 }
 
+/// Records the server's certificate and accepts it: used only to *show* a
+/// certificate to an admin, never to talk to the server.
+#[derive(Debug)]
+struct Capture {
+    seen: std::sync::Mutex<Option<Vec<u8>>>,
+    provider: std::sync::Arc<rustls::crypto::CryptoProvider>,
+}
+
+impl rustls::client::danger::ServerCertVerifier for Capture {
+    fn verify_server_cert(
+        &self,
+        end_entity: &rustls::pki_types::CertificateDer<'_>,
+        _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        _server_name: &rustls::pki_types::ServerName<'_>,
+        _ocsp: &[u8],
+        _now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        if let Ok(mut s) = self.seen.lock() {
+            *s = Some(end_entity.to_vec());
+        }
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.provider.signature_verification_algorithms)
+    }
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.provider.signature_verification_algorithms)
+    }
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.provider.signature_verification_algorithms.supported_schemes()
+    }
+}
+
+/// The certificate `host:port` presents in a TLS handshake. Nothing is sent
+/// after the handshake, and no client certificate is offered: a gateway that
+/// requires one aborts the handshake after showing its own, which is enough.
+pub async fn peer_certificate(host: &str, port: u16, timeout: std::time::Duration) -> Result<Vec<u8>, String> {
+    use std::sync::Arc;
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let capture = Arc::new(Capture { seen: std::sync::Mutex::new(None), provider: provider.clone() });
+    let config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| e.to_string())?
+        .dangerous()
+        .with_custom_certificate_verifier(capture.clone())
+        .with_no_client_auth();
+    let name = rustls::pki_types::ServerName::try_from(host.to_string()).map_err(|e| format!("{host}: {e}"))?;
+    let tcp = tokio::time::timeout(timeout, tokio::net::TcpStream::connect((host, port)))
+        .await
+        .map_err(|_| format!("timed out connecting to {host}:{port}"))?
+        .map_err(|e| format!("cannot connect to {host}:{port}: {e}"))?;
+    let handshake = tokio::time::timeout(timeout, tokio_rustls::TlsConnector::from(Arc::new(config)).connect(name, tcp)).await;
+    let seen = capture.seen.lock().ok().and_then(|mut s| s.take());
+    match (seen, handshake) {
+        (Some(der), _) => Ok(der),
+        (None, Err(_)) => Err(format!("timed out in the TLS handshake with {host}:{port}")),
+        (None, Ok(Err(e))) => Err(format!("TLS handshake with {host}:{port} failed: {e}")),
+        (None, Ok(Ok(_))) => Err("the server presented no certificate".into()),
+    }
+}
+
 /// A hint for a TLS failure on a pinned endpoint, from the error chain text.
 pub(crate) fn hint(chain: &str) -> Option<&'static str> {
     let c = chain.to_ascii_lowercase();
@@ -160,6 +231,40 @@ mod tests {
         assert!(parse_pem_bundle("nothing here").is_err());
         assert!(parse_pem_bundle(&format!("{BEGIN}\n!!!\n{END}")).is_err());
         assert!(parse_pem_bundle(&format!("{BEGIN}\nAAAA\n")).is_err());
+    }
+
+    /// The fetch completes a handshake and sends no application data.
+    #[tokio::test]
+    async fn fetch_is_a_handshake_only() {
+        use std::sync::Arc;
+        use tokio::io::AsyncReadExt;
+        let key = rcgen::KeyPair::generate().unwrap();
+        let mut params = rcgen::CertificateParams::new(vec!["127.0.0.1".to_string()]).unwrap();
+        params.is_ca = rcgen::IsCa::ExplicitNoCa;
+        let cert = params.self_signed(&key).unwrap();
+        let der = cert.der().to_vec();
+        let server = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![cert.der().clone()],
+                rustls::pki_types::PrivateKeyDer::Pkcs8(key.serialize_der().into()),
+            )
+            .unwrap();
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        let got = tokio::spawn(async move {
+            let (s, _) = l.accept().await.unwrap();
+            let mut tls = tokio_rustls::TlsAcceptor::from(Arc::new(server)).accept(s).await.unwrap();
+            let mut buf = vec![0u8; 64];
+            // whatever the client sends after the handshake (nothing: EOF or a close)
+            tokio::time::timeout(std::time::Duration::from_secs(3), tls.read(&mut buf)).await.ok().and_then(|r| r.ok()).unwrap_or(0)
+        });
+        let pem = crate::fetch_certificate(&format!("https://127.0.0.1:{port}/some/path?x=1")).await.unwrap();
+        assert_eq!(parse_pem_bundle(&pem).unwrap()[0], der);
+        assert_eq!(got.await.unwrap(), 0, "no request bytes after the handshake");
+        assert!(crate::fetch_certificate("http://127.0.0.1:1/").await.is_err());
     }
 
     #[test]

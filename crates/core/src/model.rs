@@ -229,6 +229,11 @@ pub struct Server {
     pub suspended: bool,
     #[serde(default)]
     pub status: Option<ServerStatus>,
+    /// Set when an admin excluded this server (or its egg) from hostname
+    /// routing (D16): its hostnames are unroutable, with this reason.
+    /// Exclusion by automatic detection alone does not set it.
+    #[serde(default)]
+    pub routing_excluded: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

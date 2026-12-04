@@ -377,26 +377,19 @@ impl GateClient {
     }
 }
 
-/// Trust on first use, confirmed by an admin: connects to `url` without
-/// checking the certificate (presenting `identity` if given) and returns the
-/// certificate the server presented, as PEM. Nothing is sent but a GET of
-/// the URL, so no token leaves the panel; the admin compares the fingerprint
-/// with the one the gateway's setup script printed before saving it.
-pub async fn fetch_certificate(url: &str, identity: Option<&tls::ClientIdentity>) -> Result<String, String> {
-    if !url.starts_with("https://") {
+/// Trust on first use, confirmed by an admin: returns the certificate the
+/// server at `url` presents, as PEM. Only a TLS handshake takes place (no
+/// HTTP request, no client certificate, no token); the admin compares the
+/// fingerprint with the one the gateway's setup script printed before
+/// saving it.
+pub async fn fetch_certificate(url: &str) -> Result<String, String> {
+    let u = url::Url::parse(url).map_err(|e| e.to_string())?;
+    if u.scheme() != "https" {
         return Err("only an https:// URL has a certificate to fetch".into());
     }
-    let mut b = builder().tls_danger_accept_invalid_certs(true).tls_info(true);
-    if let Some(id) = identity {
-        b = b.identity(reqwest::Identity::from_pem(id.bundle().as_bytes()).map_err(|e| chain(&e))?);
-    }
-    let resp = b.build().map_err(|e| chain(&e))?.get(url).send().await.map_err(|e| explain(&e))?;
-    let der = resp
-        .extensions()
-        .get::<reqwest::tls::TlsInfo>()
-        .and_then(|t| t.peer_certificate())
-        .ok_or("the server presented no certificate")?;
-    Ok(tls::der_to_pem(der))
+    let host = u.host_str().ok_or("the URL has no host")?.trim_start_matches('[').trim_end_matches(']').to_string();
+    let port = u.port_or_known_default().unwrap_or(443);
+    tls::peer_certificate(&host, port, Duration::from_secs(10)).await.map(|der| tls::der_to_pem(&der))
 }
 
 #[cfg(test)]

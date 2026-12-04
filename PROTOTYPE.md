@@ -89,7 +89,9 @@ lab/lab.sh build      # compile gatectl and the lab tools into lab/.run/bin
 lab/lab.sh up         # start the panel (heavy image) and the lab; seed the panel DB and the operator's edge records
 lab/lab.sh ext        # package the extension and install it in the lab panel (compiles on restart)
 lab/e2e.sh            # gatectl scenario (32 checks)
-lab/ext-e2e.sh        # extension scenario through its HTTP API (141 checks)
+lab/ext-e2e.sh        # extension scenario through its HTTP API (165 checks)
+lab/wings-check.sh    # after ext-e2e: a real Wings node and a real Minecraft server (30 checks)
+lab/lan-check.sh      # after ext-e2e: the LAN channel with deploy/gate unchanged (25 checks)
 lab/ui-smoke.sh       # after ext-e2e: every page in Chromium (Playwright), screenshots in lab/.run/ui/
 lab/import-demo.sh scan|commit   # gatectl import of a hand-written legacy setup
 lab/lab.sh ping 10.10.0.11:25565 --host survival.play.example.com --login

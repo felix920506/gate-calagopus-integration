@@ -166,6 +166,11 @@ pub fn render(topo: &Topology, panel: &PanelSnapshot, settings: &RenderSettings)
             continue;
         };
         plan.ingress = target.gateways.clone();
+        if let Some(why) = &server.routing_excluded {
+            plan.state = HostnameState::Unroutable(why.clone());
+            plans.push(plan);
+            continue;
+        }
 
         let Some(alloc) = panel.effective_allocation(server, h.allocation) else {
             plan.state = HostnameState::Unroutable("server has no allocation".into());

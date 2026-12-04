@@ -214,8 +214,11 @@ A pass costs one record listing per zone, plus one lookup for each hostname that
 - **Testing:**
   - Real Cloudflare has been exercised with `lab/demo.sh` against a test zone: zone lookup, tagged DNS-only CNAMEs, create, delete, retarget and conflicts. Start the trial on a subdomain anyway.
   - The kit has run on a real VPS, as an ingress gateway in another region linked to inner gateways: Let's Encrypt for the API, the token and IP allowlist, the firewall, restarts, and a public player's IP kept across the hop.
-  - The control channels have run against that VPS: Tailscale as the primary, from the panel container through the host, and a Cloudflare Tunnel behind Access as the fallback. Tested: a tailnet outage (the panel switched to the fallback and a new hostname reached the gateway in 13 s), both channels down (the gateway kept its routes), recovery to the primary on the next pass, and a reboot (back on the tailnet with no manual step). Headscale has not been tried.
+  - The control channels have run against that VPS: Tailscale as the primary, from the panel container through the host, and a Cloudflare Tunnel behind Access as the fallback. Tested: a tailnet outage (the panel switched to the fallback and a new hostname reached the gateway in 13 s), both channels down (the gateway kept its routes), recovery to the primary on the next pass, and a reboot (back on the tailnet with no manual step). Headscale was not tried separately: it replaces only the coordination server, and the clients are the same Tailscale.
+  - A real Calagopus Wings node in the lab (`lab/wings-check.sh`): servers created, installed, started, stopped and deleted through the panel, and a real Minecraft server reached through two gateway hops.
+  - The LAN channel with the gateway kit unchanged, on a Docker LAN (`lab/lan-check.sh`), including the kit's firewall and refused intruders.
 - **Hostname rename:** remove the hostname and add the new one.
+- **Moving a hostname to another edge target** (or a transfer to a node only another region's gateways reach) is not make-before-break. The old gateways drop the route in the same pass in which the new ones add it, and the CNAME follows once the new target carries the hostname. Players whose resolver still has the old CNAME cached (up to Cloudflare's automatic TTL, 5 minutes) reach the old gateways' catch-all until it expires. Do it at a quiet time.
 
 ## Server transfers
 

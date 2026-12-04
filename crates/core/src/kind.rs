@@ -67,6 +67,23 @@ fn first_match<'a>(hay: &str, needles: &[&'a str]) -> Option<&'a str> {
     })
 }
 
+/// A Java server or proxy name at the start of a word of the egg name
+/// ("PaperMC", "BungeeCord", "NeoForge" but not "Leaflet"); multi-word
+/// names ("vanilla minecraft") as a phrase.
+fn egg_name_match(egg_name: &str) -> Option<&'static str> {
+    let hay = words(egg_name);
+    let tokens: Vec<&str> = hay.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    JAVA_NAMES.iter().copied().find(|n| {
+        if n.contains(' ') {
+            hay.contains(n)
+        } else if n.len() <= 4 {
+            tokens.iter().any(|w| w == n)
+        } else {
+            tokens.iter().any(|w| w.starts_with(n))
+        }
+    })
+}
+
 /// Classifies an egg. Anything without a Minecraft Java signal is excluded:
 /// a missed Java egg only means its servers are not queued for a hostname
 /// until an admin overrides it, while a wrongly routed game server would get
@@ -85,8 +102,11 @@ pub fn detect(egg: &EggInfo) -> Detected {
     if egg.done.iter().any(|d| d.contains("For help, type")) {
         return route("Minecraft Java startup message".into());
     }
-    if let Some(w) = first_match(&egg.name, JAVA_NAMES) {
-        return route(format!("\"{w}\" in the egg name"));
+    // a product name alone is weak ("Paperless-ngx", "Forgejo"): it needs a
+    // Minecraft nest or "minecraft" in the egg's own name as well
+    let minecraft = words(&name).contains("minecraft");
+    if let Some(w) = egg_name_match(&egg.name).filter(|_| minecraft) {
+        return route(format!("\"{w}\" in the egg name, in the Minecraft nest"));
     }
     if let Some(i) = egg.images.iter().find(|i| first_match(i, JAVA_IMAGES).is_some()) {
         if words(&egg.nest).contains("minecraft") {
@@ -179,6 +199,13 @@ mod tests {
         assert_eq!(detect(&bot).routing, Routing::Route);
         // short needles match whole words only: "leaf" is not "leaflet"
         assert_eq!(detect(&egg("Apps", "Leaflet tiles")).routing, Routing::Exclude);
+        // a Java product name needs a Minecraft context
+        assert_eq!(detect(&egg("Apps", "Paperless-ngx")).routing, Routing::Exclude);
+        assert_eq!(detect(&egg("Git", "Forgejo")).routing, Routing::Exclude);
+        assert_eq!(detect(&egg("Minecraft", "BungeeCord")).routing, Routing::Route);
+        assert_eq!(detect(&egg("Minecraft", "Paper")).routing, Routing::Route);
+        assert_eq!(detect(&egg("Proxies", "Velocity Minecraft proxy")).routing, Routing::Route);
+        assert_eq!(detect(&egg("Proxies", "Velocity")).routing, Routing::Exclude);
     }
 
     #[test]

@@ -186,6 +186,15 @@ check "creative via gw-in-2" "$(ping 10.10.0.12:25565 --host creative.play.examp
 check "generated hostname reaches newbie" "$(ping 10.10.0.11:25565 --host 0a050000.play.example.com --login)" "fra-newbie"
 check "skyblock direct via gw-in-3" "$(ping 10.10.0.13:25565 --host skyblock.play.example.com --login)" "ams-skyblock"
 check "unknown host hits the catch-all" "$(ping 10.10.0.11:25565 --host nope.play.example.com)" "Unknown server address"
+# an admin's exclusion (not detection) stops routing; the record stays
+body PUT $A/servers/$CREA/routing '{"routing":"exclude"}' >/dev/null
+s=$(body POST $A/sync)
+check "admin exclusion: hostname becomes unroutable" "$(body GET $A/hostnames | jq -r '.[]|select(.hostname=="creative.play.example.com").dns_error')" "excluded from hostname routing by an admin"
+check "...its route is gone" "$(ping 10.10.0.12:25565 --host creative.play.example.com)" "Unknown server address"
+check "...its DNS record stays" "$(./lab.sh dns)" '"name":"creative.play.example.com"'
+body PUT $A/servers/$CREA/routing '{"routing":null}' >/dev/null
+body POST $A/sync >/dev/null
+check "...and routes again when the exclusion is lifted" "$(ping 10.10.0.12:25565 --host creative.play.example.com --login)" "fra-creative"
 
 echo "== user view (read-only)"
 u=$(body GET /api/client/servers/$SURV/gate-routing)

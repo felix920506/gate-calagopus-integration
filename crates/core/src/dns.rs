@@ -194,6 +194,17 @@ pub fn plan_zone(
                 .collect::<Vec<_>>()
                 .join(", ")
         };
+        // another installation's record (staging next to production) is
+        // never adopted or converted, whatever it points at
+        let foreign = others.iter().any(|r| r.comment.as_deref().is_some_and(|c| c.starts_with(COMMENT_PREFIX)));
+        if foreign {
+            ops.push(DnsOp::Conflict {
+                hostname_id: d.hostname_id,
+                name: d.name.clone(),
+                reason: format!("record(s) owned by another Gate Routing installation: {}", describe()),
+            });
+            continue;
+        }
         if !d.adoptable {
             ops.push(DnsOp::Conflict {
                 hostname_id: d.hostname_id,
@@ -325,6 +336,15 @@ mod tests {
         let state = ZoneState { managed: vec![], at_names: at };
         let ops = plan_zone(&[want(1, "a.example.com", false)], &state, &HashMap::new(), P);
         assert!(matches!(&ops[0], DnsOp::Conflict { .. }));
+        // ...even for an imported (adoptable) hostname whose record matches
+        let ops = plan_zone(&[want(1, "a.example.com", true)], &state, &HashMap::new(), P);
+        assert!(matches!(&ops[0], DnsOp::Conflict { reason, .. } if reason.contains("another")), "{ops:?}");
+        // ...and an A record with another installation's tag is not converted
+        let a_rec = rec("s2", "a.example.com", "A", "192.0.2.1", Some(ownership_comment(other, Uuid::from_u128(7))));
+        let state = ZoneState { managed: vec![], at_names: HashMap::from([("a.example.com".to_string(), vec![a_rec])]) };
+        let addrs = HashMap::from([("edge.example.com".to_string(), vec!["192.0.2.1".parse().unwrap()])]);
+        let ops = plan_zone(&[want(1, "a.example.com", true)], &state, &addrs, P);
+        assert!(matches!(&ops[0], DnsOp::Conflict { .. }), "{ops:?}");
         assert!(valid_instance("prod-1") && !valid_instance("Prod") && !valid_instance("a:b") && !valid_instance(""));
     }
 }

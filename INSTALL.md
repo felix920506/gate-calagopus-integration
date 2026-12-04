@@ -210,11 +210,15 @@ To step back at any point, set the gateway to **Observe**. Its routes stay as th
    - `…_channels`: the fallback URL and the Access credentials;
    - `…_kinds`: the server-type overrides;
    - `…_lan`: the LAN certificates;
-   - `…_fallback_switch`: the per-gateway fallback switch.
+   - `…_fallback_switch`: the per-gateway fallback switch;
+   - `…_known_routes`: the route each gateway last carried for each hostname, used while that gateway is unreachable.
 
    They only add tables and columns, with defaults that keep today's behaviour.
 3. After the restart:
-   - **Server types:** check the classification. Servers on excluded eggs leave the pending queue. Hostnames they already have keep routing, and are flagged.
+   - **Server types:** check the classification. Servers on excluded eggs leave the pending queue.
+     - Hostnames on a server that is excluded only by detection keep routing, and are flagged.
+     - Hostnames on a server that an admin excluded (on the egg or the server) stop routing; their DNS records are kept. Earlier builds kept routing them, so check the flagged hostnames before upgrading.
+     - Egg names alone (Paper, Forge, Velocity, …) now count only in a Minecraft nest or with "minecraft" in the egg name, so an app such as Paperless-ngx is no longer routed.
    - **Fallbacks:** both kinds stay allowed, and every existing fallback stays on, until you change it.
 
 ### Gateways

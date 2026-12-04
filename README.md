@@ -100,13 +100,15 @@ All builds run in Docker, so no local Rust or Node toolchain is needed.
 | Run the gatectl end-to-end checks | `lab/e2e.sh` |
 | Fast extension compile loop | `scripts/ext-dev-build.sh` |
 | Server transfers through the panel's real completion endpoint (run after `demo.sh`) | `lab/transfer-check.sh` |
+| A real Calagopus Wings node: create, install, route, stop, exclude and delete a real Minecraft server (run after `ext-e2e`; downloads the server jar) | `lab/wings-check.sh` |
+| The LAN channel on a Docker LAN, using the gateway kit from `deploy/gate` unchanged (run after `ext-e2e`) | `lab/lan-check.sh` |
 | Click-through demo: a configured setup with demo accounts, exposed on `DEMO_BIND` for a browser and a Minecraft client | `DEMO_BIND=<ip> lab/demo.sh` (add `DEMO_CF_TOKEN_FILE` and `DEMO_CF_ZONE` for a real Cloudflare zone) |
 
 The repository layout, the lab topology and what each test checks are in [`PROTOTYPE.md`](PROTOTYPE.md).
 
 ## Documents
 
-- [`docs/STUDY.md`](docs/STUDY.md): the design study, covering requirements, decisions D1–D18 and findings.
+- [`docs/STUDY.md`](docs/STUDY.md): the design study, covering requirements, decisions D1–D18, findings and the outside review (§23).
 - [`INSTALL.md`](INSTALL.md): the install guides (from scratch, onto an existing setup, upgrade).
 - [`deploy/README.md`](deploy/README.md): the trial deployment runbook.
 - [`PROTOTYPE.md`](PROTOTYPE.md): the code layout, the lab and the test coverage.
