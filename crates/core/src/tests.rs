@@ -339,3 +339,20 @@ fn import_never_guesses_between_servers_sharing_an_address() {
     let plan = classify(&t, &p, &live, &|_| vec![]);
     assert!(plan.skipped.iter().any(|s| s.host == "x.play.example.com" && matches!(s.kind, SkipKind::Blocked) && s.reason.contains("2 server")), "{:#?}", plan.skipped);
 }
+
+#[test]
+fn any_panel_status_stops_routing_to_the_server() {
+    let t = topo();
+    for st in [ServerStatus::Installing, ServerStatus::InstallFailed, ServerStatus::RestoringBackup, ServerStatus::BackupRestoreFailed, ServerStatus::Unknown] {
+        let mut p = panel();
+        p.servers.get_mut(&S_SURV).unwrap().status = Some(st);
+        let r = render(&t, &p, &RenderSettings::default());
+        let direct: Vec<_> = r.routes.values().flatten().filter(|x| x.host == ["survival.play.example.com"] && x.backend == [RenderSettings::default().unreachable_backend]).collect();
+        assert!(!direct.is_empty(), "{st:?}: {:#?}", r.routes);
+    }
+    // a status this build does not know parses as Unknown, not as "no status"
+    let s: ServerStatus = serde_json::from_value(serde_json::json!("REINSTALL_FAILED")).unwrap();
+    assert_eq!(s, ServerStatus::Unknown);
+    let s: ServerStatus = serde_json::from_value(serde_json::json!("BACKUP_RESTORE_FAILED")).unwrap();
+    assert_eq!(s, ServerStatus::BackupRestoreFailed);
+}

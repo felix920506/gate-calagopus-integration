@@ -2,7 +2,7 @@
 
 use crate::graph::{Issue, Paths, Severity};
 use crate::hostname::{glob_match, normalize_hostname, resolve_zone};
-use crate::model::{PanelSnapshot, ServerStatus, Topology};
+use crate::model::{PanelSnapshot, Topology};
 use crate::route::{Fallback, FallbackVersion, LiteRoute};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -242,7 +242,7 @@ pub fn render(topo: &Topology, panel: &PanelSnapshot, settings: &RenderSettings)
                         settings.unreachable_backend.clone(),
                         fallback(motd(&settings.suspended_motd, &server.name, &name), "Suspended"),
                     ),
-                    (false, Some(ServerStatus::Installing | ServerStatus::InstallFailed | ServerStatus::RestoringBackup)) => (
+                    (false, Some(_)) => (
                         settings.unreachable_backend.clone(),
                         fallback(motd(&settings.installing_motd, &server.name, &name), "Installing"),
                     ),

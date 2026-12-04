@@ -164,7 +164,7 @@ The route on `g` depends only on `(g, N)`, so a gateway that sits on several pat
 
 Allocation address resolution and status handling are unchanged:
 - The address is `node.gate_backend_host ?? alloc.ip_alias ?? host(alloc.ip)`. `0.0.0.0` / `::` makes the hostname *unroutable*.
-- Suspended or installing servers get backend `127.0.0.1:1` plus the matching MOTD, rendered only on the gateway that reaches `N`. The other hops forward as normal.
+- Suspended servers, and servers with any panel status (installing, install failed, restoring or failed restoring a backup, or a status this build does not know) get backend `127.0.0.1:1` plus the matching MOTD, rendered only on the gateway that reaches `N`. The other hops forward as normal.
 
 ### 5.3 Per-gateway route list order
 
@@ -681,7 +681,7 @@ A Calagopus panel hosts whatever its eggs describe: Bedrock servers, Rust, Terra
 
 | # | Signal | Result |
 |---|---|---|
-| 1 | Nest or egg name contains a Bedrock name (`bedrock`, `pocketmine`, `nukkit`, `geyser`, `bds`, `endstone`, `liteloader`, `levilamina`, `dragonfly`) | excluded. This rule runs first, because Nukkit and Geyser standalone run on Java images. |
+| 1 | Nest or egg name contains a Bedrock name (`bedrock`, `pocketmine`, `nukkit`, `geyser`, `bds`, `endstone`, `liteloaderbds`, `levilamina`, `dragonfly`) | excluded. This rule runs first, because Nukkit and Geyser standalone run on Java images. |
 | 2 | `features` contains `eula` or `java_version`, which the Pterodactyl and Pelican Minecraft eggs carry and which drive the panel's own EULA and Java-version prompts | routed |
 | 3 | `config_startup.done` contains `For help, type`, the vanilla, Paper and Forge "server ready" line | routed |
 | 4 | A word of the egg name starts with a Java server or proxy name (Paper, Spigot, Purpur, Folia, Fabric, Forge, NeoForge, Quilt, Velocity, BungeeCord, Waterfall, …), and the nest or the egg name says Minecraft (§23: "Paperless-ngx" and "Forgejo" alone are not Minecraft) | routed |
@@ -803,7 +803,7 @@ Some operators don't want the panel's API traffic to pass through Cloudflare at 
 
 ## 23. Outside review and real-node tests (2026-12-04)
 
-An outside review (GPT 6.1 Sol, static, given the code but not this study's conclusions; a second one by Grok 4.7 stopped early on a usage limit, with no findings) and two new lab checks before a production trial.
+Two outside reviews (GPT 6.1 Sol, then DeepSeek V4.1 Flash, both static and given the code but not this study's conclusions; one by Grok 4.7 stopped early on a usage limit, with no findings) and two new lab checks before a production trial. R1–R10 are from the first review, R11–R12 from the second.
 
 ### Review findings and what changed
 
@@ -819,6 +819,8 @@ An outside review (GPT 6.1 Sol, static, given the code but not this study's conc
 | R8 | `lan-tls.sh trust-panel panel-client.pem`, as documented, looked for the file inside `lan/`. | File arguments are resolved against the caller's directory. `lab/lan-check.sh` runs the documented command. |
 | R9 | The certificate "fetch" sent an HTTPS GET to the URL with verification off, an SSRF-shaped request. | A bare TLS handshake (rustls, no client certificate, no HTTP); a unit test proves the server receives no bytes. |
 | R10 | Moving a hostname to another edge target is not make-before-break. | Documented as a known limit in the runbook: players with the old CNAME cached hit the old gateways' catch-all for up to the TTL. |
+| R11 | A server whose panel status was `BACKUP_RESTORE_FAILED` was routed to as if healthy, and a status unknown to this build was read as no status at all (the review named `REINSTALL_FAILED`, which Calagopus 1.2.11 does not have; its enum is the four statuses below). | Any panel status (installing, install failed, restoring a backup, restore failed) sends players to the unreachable backend with the installing MOTD. An unknown status parses as `Unknown`, is treated the same way, and is logged. |
+| R12 | `liteloader` was on the Bedrock list, so a Java LiteLoader egg was excluded as Bedrock. | The Bedrock list names `liteloaderbds` (LiteLoaderBDS, now LeviLamina); a Java LiteLoader egg is classified by its other signals. |
 
 ### Real-node and LAN tests
 

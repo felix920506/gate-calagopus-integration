@@ -213,6 +213,11 @@ pub enum ServerStatus {
     InstallFailed,
     RestoringBackup,
     BackupRestoreFailed,
+    /// A status this build does not know. Every panel status means the
+    /// server is not running normally (normal is no status), so it is
+    /// treated like an install: not routed to.
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

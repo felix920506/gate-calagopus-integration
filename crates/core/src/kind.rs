@@ -40,7 +40,7 @@ pub struct Detected {
 /// Java images (Geyser standalone): checked first, so their Java signals do
 /// not count.
 const BEDROCK: &[&str] =
-    &["bedrock", "pocketmine", "nukkit", "geyser", "bds", "endstone", "liteloader", "levilamina", "dragonfly"];
+    &["bedrock", "pocketmine", "nukkit", "geyser", "bds", "endstone", "liteloaderbds", "levilamina", "dragonfly"];
 
 /// Java servers and Java-protocol proxies (Gate can forward to a proxy).
 const JAVA_NAMES: &[&str] = &[
@@ -182,6 +182,12 @@ mod tests {
         assert_eq!(detect(&egg("Minecraft", "Vanilla Bedrock")).routing, Routing::Exclude);
         assert_eq!(detect(&egg("Minecraft", "PocketMine-MP")).routing, Routing::Exclude);
         assert_eq!(detect(&egg("Minecraft", "Geyser Standalone")).routing, Routing::Exclude);
+        assert_eq!(detect(&egg("Minecraft", "LiteLoaderBDS")).routing, Routing::Exclude);
+        assert_eq!(detect(&egg("Minecraft", "LiteLoader BDS")).routing, Routing::Exclude);
+        // LiteLoader for Java is a Java mod loader, not the Bedrock one
+        let mut lite = egg("Minecraft", "LiteLoader 1.12.2");
+        lite.images = vec!["ghcr.io/pterodactyl/yolks:java_8".into()];
+        assert_eq!(detect(&lite).routing, Routing::Route);
     }
 
     #[test]

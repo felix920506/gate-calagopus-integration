@@ -337,7 +337,13 @@ pub async fn panel_snapshot(db: &PgPool) -> Result<PanelSnapshot, anyhow::Error>
                 primary_allocation: r.try_get("primary_allocation")?,
                 allocations: vec![],
                 suspended: r.try_get("suspended")?,
-                status: status.and_then(|s| serde_json::from_value(serde_json::Value::String(s)).ok()),
+                status: status.map(|s| {
+                    let parsed = serde_json::from_value(serde_json::Value::String(s.clone())).unwrap_or(ServerStatus::Unknown);
+                    if parsed == ServerStatus::Unknown {
+                        tracing::warn!(server = %uuid, "gate routing: unknown server status {s:?}; not routing to it until it clears");
+                    }
+                    parsed
+                }),
                 routing_excluded: None,
             },
         );
