@@ -4,6 +4,10 @@ How to put the Gate Routing extension and its gateways into a production
 panel for a trial. The design is in [`docs/STUDY.md`](../docs/STUDY.md); the
 code layout in [`PROTOTYPE.md`](../PROTOTYPE.md).
 
+For a shorter, step-by-step version (from scratch, onto an existing
+Calagopus + Gate setup, or upgrading an earlier build), see
+[`INSTALL.md`](../INSTALL.md).
+
 The rollout is built so nothing changes for players until you switch a
 gateway to *managed*, and so you can step back at any point (see
 [Rolling back](#rolling-back)).

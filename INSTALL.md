@@ -1,0 +1,267 @@
+# Installing Gate Routing
+
+There are three paths. Pick the one that matches what you run today:
+
+| You have | Follow |
+|---|---|
+| A Calagopus panel, but no Gate gateways yet | [A. Start from scratch](#a-start-from-scratch) |
+| A Calagopus panel and Gate gateways already carrying players, with routes and DNS records made by hand or by another tool | [B. Add to an existing setup](#b-add-to-an-existing-setup) |
+| An earlier build of this extension | [C. Upgrade an earlier build](#c-upgrade-an-earlier-build) |
+
+Every path ends the same way. Gateways join in **observe** mode, so the panel only shows what it would change. Nothing changes for players or in DNS until you switch a gateway to **managed**. The details behind each step (channels, firewall, safety nets, rollback) are in the runbook, [`deploy/README.md`](deploy/README.md).
+
+## Requirements
+
+- **Panel:** Calagopus **1.2.11 or newer**, with the `:heavy` image, which compiles extensions.
+- **Gateways:** Gate **v0.83.4** in Lite mode, with Docker Compose on each gateway host.
+- **DNS:** a Cloudflare zone and a custom API token with `Zone → DNS → Edit` and `Zone → Zone → Read` on that zone.
+- **Control channel:** one of these, so the panel can reach each gateway's API:
+  - a tailnet (Tailscale or Headscale) joining the panel host and the gateways; or
+  - a private network that the panel and the gateways share (LAN, mutual TLS); or
+  - a public HTTPS port on the gateway, with an IP allowlist.
+
+  A Cloudflare Tunnel or a public HTTPS port can also serve as an optional fallback.
+- **Build machine:** Python 3.11+. The panel does the compiling.
+
+## Build the archive (all paths)
+
+```sh
+git clone https://github.com/felix920506/gate-calagopus-integration
+cd gate-calagopus-integration
+scripts/package-extension.py      # -> dist/dev_felix920506_gaterouting.c7s.zip
+```
+
+---
+
+## A. Start from scratch
+
+### A1. Set up each gateway host
+
+On each gateway host:
+
+```sh
+sudo mkdir -p /opt/gate && sudo cp -r deploy/gate/. /opt/gate/ && cd /opt/gate
+mkdir -p gate && cp ingress.yml gate/config.yml        # or inner.yml for a gateway behind another gateway
+cp env.example .env && chmod 600 .env
+sed -i "s/^GATE_API_TOKEN=.*/GATE_API_TOKEN=$(openssl rand -hex 32)/" .env
+```
+
+Keep a copy of the token: you enter it in the panel.
+
+Then choose the primary channel. Do **one** of the following:
+
+- **Tailnet:**
+  1. Merge [`deploy/tailscale/policy.hujson`](deploy/tailscale/policy.hujson) into your tailnet policy.
+  2. On the gateway, run `tailscale up --auth-key=<tag:gate key> --hostname=<name>`.
+  3. The panel's API URL is `http://<tailscale ip -4>:8444`.
+
+  Nothing else to enable: `:8444` is in the base Caddyfile.
+- **LAN** (the panel is on the same private network):
+  1. Run `./lan-tls.sh init <gateway LAN address>` and note the fingerprint it prints.
+  2. In the panel, download the client certificate from **Settings → LAN client certificate**. This is possible once the extension is installed (step A3).
+  3. Run `./lan-tls.sh trust-panel panel-client.pem`.
+  4. Set `LAN_PANEL_IPS` in `.env`, then run `cp lan-https.caddy enabled/`.
+  5. The panel's API URL is `https://<LAN address>:8446`.
+- **Public HTTPS only:**
+  1. Run `cp public-https.caddy enabled/`.
+  2. Set `API_HOSTNAME` and `PANEL_IPS` in `.env`.
+  3. The panel's API URL is `https://<API_HOSTNAME>:8443`.
+
+Optionally, add a fallback:
+
+- **Cloudflare Tunnel:**
+  1. Run `deploy/cloudflare/gate-api-tunnel.sh create <gateway> api-<gateway>.<zone>` with a setup token.
+  2. Append the `gateway.env` it writes to `.env`, and keep `panel.env` for step A4.
+  3. Run `cp cloudflare-tunnel.caddy enabled/`.
+- **Public HTTPS:** as in the public HTTPS option above, but enter its URL as the *fallback* URL in the panel.
+
+### A2. Firewall and start the gateway
+
+1. Adapt [`nftables.conf`](deploy/gate/nftables.conf): uncomment the lines for the channels you chose, and for an inner gateway, restrict 25565 to `@upstreams`.
+2. Run `nft -f nftables.conf`.
+3. Start the gateway:
+
+   ```sh
+   docker compose up -d                     # add --profile tunnel for the Cloudflare Tunnel fallback
+   docker compose logs gate | grep -E 'lite mode|auto config reload'
+   ```
+
+### A3. Install the extension
+
+1. **Back up the panel database.**
+2. Upload the archive under **Admin → Extensions**. The panel compiles it in the background (1–3 minutes) and restarts onto it.
+3. For the tailnet channel, also install Tailscale on the panel's **host** with a `tag:gate-panel` key. The container reaches the tailnet through the host.
+
+### A4. Configure the panel
+
+Go to Admin → Extensions → Gate Routing → Configure.
+
+1. **Settings:**
+   - Enter the Cloudflare token, grace period, removal limit and reserved names.
+   - Under **Fallback channels**, switch off any fallback kind you will never use.
+2. **Server types:**
+   - Check that the eggs that aren't Minecraft Java are excluded: Bedrock, other games and bots.
+   - Override any egg that is classified wrongly.
+3. **Gateways:** add each one with:
+   - its API URL and token;
+   - its fallback, if any. For a tunnel, the Access client ID and secret come from `panel.env`;
+   - its upstream address, egress IPs, and the nodes or locations it reaches.
+
+   For a LAN gateway, click **Fetch from gateway** and accept only if the fingerprint matches what `lan-tls.sh init` printed.
+4. **Topology:**
+   - Add the links between gateways (inner gateways behind ingress ones).
+   - Add the edge targets: your A/AAAA names pointing at the ingress gateways.
+   - Add the zones, and mark one as the default.
+   - Add node addresses wherever an allocation uses `0.0.0.0` or a private address.
+5. **Overview → Start from scratch.** Every routed server joins the pending queue. Excluded servers don't.
+
+### A5. Go live
+
+1. Assign hostnames from the pending queue, or on a server's **Hostnames** tab.
+2. Check **Overview → Preview next pass** and **Gateways → Diff**.
+3. Switch the gateways to **managed**: inner gateways first, then one ingress gateway.
+4. Test with a Minecraft client.
+5. Switch the remaining ingress gateways.
+
+From that point, the panel creates the DNS records (DNS-only CNAMEs) for hostnames that are live on every ingress gateway of their edge target.
+
+---
+
+## B. Add to an existing setup
+
+You already have Gate gateways carrying players, and DNS records for their hostnames. The goal is to take them over without a gap: the panel first learns what is there, then shows a diff, and replaces routes only when you switch a gateway to managed.
+
+### B1. Check the existing gateways
+
+For each existing Gate instance:
+
+- **Version:** Gate **v0.83.4** is the tested release. The panel shows a warning on older ones. Update in your normal maintenance window, before starting.
+- **Lite mode:** `config.lite.enabled: true`. The panel manages only `lite.routes`, and leaves the rest of the config alone. Gate's full proxy mode isn't supported.
+- **API:** enable it on loopback only. Never expose 8080: Gate's API has no authentication.
+
+  ```yaml
+  api:
+    enabled: true
+    bind: 127.0.0.1:8080
+  ```
+
+  Gate reloads `config.yml` automatically. Leave `persist` on (the default), so that applied routes survive a restart.
+- **The config file is rewritten.** Once managed, Gate writes `config.yml` back in expanded form, without comments, after each apply. Keep a copy of your hand-written file elsewhere.
+- **Inner gateways** (PROXY protocol behind another gateway): `proxyProtocolTrustedProxies` must list the egress IPs of every gateway that links to them. Gate doesn't hot-reload this list, so set it up now, with a CIDR wide enough for future upstreams.
+
+### B2. Put the API front in place, without touching Gate
+
+Gate itself keeps running throughout this step. If Gate already runs from a compose file, add the `caddy` service (and `cloudflared`, for a tunnel) from [`deploy/gate/compose.yml`](deploy/gate/compose.yml) next to it. Otherwise run the template's compose file with Caddy alone:
+
+```sh
+sudo mkdir -p /opt/gate-api && sudo cp -r deploy/gate/. /opt/gate-api/ && cd /opt/gate-api
+cp env.example .env && chmod 600 .env       # set GATE_API_TOKEN (openssl rand -hex 32)
+docker compose up -d caddy                  # Caddy only; your existing Gate keeps running
+```
+
+Caddy uses host networking and proxies to `127.0.0.1:8080`, which is wherever your Gate's API listens. Then choose the channel and fallback as in [A1](#a1-set-up-each-gateway-host).
+
+**Firewall:** merge the API lines from [`nftables.conf`](deploy/gate/nftables.conf) into your existing rules, rather than loading the example as it is. Its input chain drops everything it doesn't list. In nftables, a drop in any table wins, so loading it next to your current rules would also block whatever else the host serves.
+
+### B3. Install the extension
+
+Same as [A3](#a3-install-the-extension): back up the database, upload the archive, and put the panel host on the tailnet if you use one.
+
+### B4. Configure, then import (don't start from scratch)
+
+1. Fill in **Settings**, **Server types**, **Gateways** and **Topology** as in [A4](#a4-configure-the-panel).
+   - When you add each gateway, the panel probes it and records its version, inbound mode and trusted proxies. The gateway stays in observe mode.
+   - Edge targets must name your existing A/AAAA records that point at the ingress gateways. The panel never edits those records.
+2. **Overview → Import.** This scans every gateway's current `lite.routes` and shows the plan before you commit it:
+
+   | Existing route | Becomes |
+   |---|---|
+   | Host matching a server's allocation | A hostname on that server. An excluded server keeps it, and it is flagged. |
+   | Any other route (another backend, a catch-all, a fallback MOTD) | A static route, kept verbatim |
+   | A route the panel can't reproduce, for example: no edge target holds every gateway that carries it; the live path differs from the one your links compute; a hop without PROXY protocol | Listed as **blocked** with the reason. Fix the topology and scan again. |
+
+   - **DNS:** an existing CNAME at an imported name is adopted. An A/AAAA record at that name that points at the edge target is converted to a CNAME (STUDY D13). Any other record at that name is reported as a **conflict** and left alone.
+   - **Records the panel didn't create** are never edited or deleted, apart from that adoption.
+3. **Review until the diff is empty or expected:**
+   - **Gateways → Diff** for each gateway;
+   - **Overview → Preview next pass**;
+   - the Hostnames tab, for conflicts and unroutable hostnames.
+
+   Fix the topology, node addresses or blocked routes until switching a gateway would change nothing you don't want.
+4. **Servers without a hostname** can now be assigned one from the pending queue. Import queues routed servers that have no hostname, without a deadline, so nothing is generated behind your back.
+
+### B5. Go live one gateway at a time
+
+Same order as [A5](#a5-go-live): inner gateways first, then one ingress gateway, test, then the rest.
+
+- If a gateway has routes the panel doesn't know about when you switch it, the switch stops and lists them. Import them, or confirm that they can go.
+- The removal limit (default 10) holds back any pass that would drop many hostnames at once.
+
+To step back at any point, set the gateway to **Observe**. Its routes stay as they are. See [Rolling back](deploy/README.md#rolling-back).
+
+---
+
+## C. Upgrade an earlier build
+
+### Panel
+
+1. **Back up the database.**
+2. Build and upload the new archive under **Admin → Extensions**. The new migrations run on restart:
+   - `…_channels`: the fallback URL and the Access credentials;
+   - `…_kinds`: the server-type overrides;
+   - `…_lan`: the LAN certificates;
+   - `…_fallback_switch`: the per-gateway fallback switch.
+
+   They only add tables and columns, with defaults that keep today's behaviour.
+3. After the restart:
+   - **Server types:** check the classification. Servers on excluded eggs leave the pending queue. Hostnames they already have keep routing, and are flagged.
+   - **Fallbacks:** both kinds stay allowed, and every existing fallback stays on, until you change it.
+
+### Gateways
+
+The gateway kit changed shape. The base `Caddyfile` now serves only the tailnet port `:8444`; every other entry point is a file in `enabled/`. When you update a gateway:
+
+1. **Copy the new files** next to your `.env` and `gate/`, keeping both:
+
+   ```sh
+   cp deploy/gate/{Caddyfile,compose.yml,*.caddy,lan-tls.sh} /opt/gate/
+   mkdir -p /opt/gate/enabled /opt/gate/lan
+   ```
+
+   The new `compose.yml` mounts `./enabled` and `./lan` into Caddy. If you keep your own compose file, add both mounts:
+
+   ```yaml
+   - ./enabled:/etc/caddy/enabled:ro
+   - ./lan:/etc/caddy/lan:ro
+   ```
+
+2. **Re-enable the entry points this gateway used before**, or they stop listening:
+
+   | The gateway was deployed from | Using | Run |
+   |---|---|---|
+   | The first published kit (`{$API_HOSTNAME}:8443` in the Caddyfile) | Public HTTPS as its only channel | `cp public-https.caddy enabled/`. `.env` already has `API_HOSTNAME` and `PANEL_IPS`. |
+   | The tailnet kit (D15) | A Cloudflare Tunnel fallback | `cp cloudflare-tunnel.caddy enabled/` |
+   | The tailnet kit (D15) | A public HTTPS fallback | Nothing: `enabled/public-https.caddy` is already there |
+
+3. **Restart Caddy and check it:**
+
+   ```sh
+   cd /opt/gate && docker compose up -d caddy && docker compose restart caddy
+   ss -ltnp | grep -E ':(8443|8444|8445|8446)\b'    # each channel you use is listening
+   ```
+
+   Then **Gateways → Probe** in the panel, which should report no error.
+4. **Optionally, move a gateway that was on public HTTPS** to the tailnet or a LAN:
+   1. Set up the new channel as in [A1](#a1-set-up-each-gateway-host).
+   2. In the panel, set the new API URL as primary and re-enter the token.
+   3. Keep the public URL as the fallback, or remove `enabled/public-https.caddy` and close 8443.
+
+Gate itself is unchanged (v0.83.4), so players aren't affected by any of these steps: only Caddy restarts.
+
+### Turning features off after upgrading
+
+- **Fallbacks:**
+  - for every gateway, use **Settings → Fallback channels**;
+  - for one gateway, use **Use the fallback** in its form;
+  - on a gateway host, remove the file from `enabled/` and restart Caddy.
+- **Hostname routing for a kind of server:** set its egg, or a single server, to **Exclude** in Server types.

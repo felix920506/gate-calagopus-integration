@@ -36,6 +36,8 @@ survival.play.example.com  CNAME  edge-eu.play.example.com   (DNS-only, created 
 
 ## Install on a panel
 
+**Step-by-step guides are in [`INSTALL.md`](INSTALL.md):** starting from scratch, adding the extension to a panel and Gate gateways that already carry players (import, then take over one gateway at a time), and upgrading an earlier build. The summary is below.
+
 You need:
 - Calagopus **1.2.11 or newer** with the `:heavy` image, which compiles extensions;
 - Gate **v0.83.4** on your gateway hosts;
@@ -104,6 +106,7 @@ The repository layout, the lab topology and what each test checks are in [`PROTO
 
 ## Documents
 
-- [`docs/STUDY.md`](docs/STUDY.md): the design study, covering requirements, decisions D1–D14 and findings.
+- [`docs/STUDY.md`](docs/STUDY.md): the design study, covering requirements, decisions D1–D18 and findings.
+- [`INSTALL.md`](INSTALL.md): the install guides (from scratch, onto an existing setup, upgrade).
 - [`deploy/README.md`](deploy/README.md): the trial deployment runbook.
 - [`PROTOTYPE.md`](PROTOTYPE.md): the code layout, the lab and the test coverage.
