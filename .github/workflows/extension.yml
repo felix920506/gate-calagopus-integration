@@ -5,14 +5,17 @@ name: Extension
 # install, so one archive serves x64 and Arm64 panels. To prove that, every
 # run installs it into the official heavy image on an x64 and an Arm64 runner
 # and builds the panel with it, as the panel itself does.
-# A tag vX.Y.Z (matching the version in extension/backend/Cargo.toml)
-# publishes the archive as a GitHub release.
+# Publishing a GitHub release (made in the web interface, tag and release
+# together) runs the same checks on the tagged commit, then attaches the
+# archive and its SHA-256 to that release. The tag must be the version in
+# extension/backend/Cargo.toml, as vX.Y.Z or X.Y.Z.
 
 on:
   push:
     branches: [main]
-    tags: ["v*"]
   pull_request:
+  release:
+    types: [published]
   workflow_dispatch:
     inputs:
       panel_image:
@@ -36,6 +39,16 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+      - name: Check the tag matches the extension version
+        if: github.event_name == 'release'
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("extension/backend/Cargo.toml","rb"))["package"]["version"])')
+          if [ "$TAG" != "v$version" ] && [ "$TAG" != "$version" ]; then
+            echo "::error::release tag $TAG does not match the extension version $version in extension/backend/Cargo.toml; nothing was attached. Bump the version, or delete this release and its tag and make it again as v$version."
+            exit 1
+          fi
       - name: Build the archive
         run: python3 scripts/package-extension.py
       - uses: actions/upload-artifact@v4
@@ -81,8 +94,8 @@ jobs:
         run: scripts/ext-build-check.sh "dist/$ARCHIVE" "$PANEL_IMAGE"
 
   release:
-    name: Release
-    if: startsWith(github.ref, 'refs/tags/v')
+    name: Attach to the release
+    if: github.event_name == 'release'
     needs: [build, test]
     runs-on: ubuntu-24.04
     permissions:
@@ -93,17 +106,12 @@ jobs:
         with:
           name: extension
           path: dist
-      - name: Check the tag matches the extension version
-        run: |
-          version=$(python3 -c 'import tomllib; print(tomllib.load(open("extension/backend/Cargo.toml","rb"))["package"]["version"])')
-          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
-            echo "::error::tag $GITHUB_REF_NAME does not match the extension version $version (extension/backend/Cargo.toml)"
-            exit 1
-          fi
-      - name: Publish
+      - name: Attach the archive
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
         run: |
-          gh release create "$GITHUB_REF_NAME" "dist/$ARCHIVE" \
-            --title "Gate Routing $GITHUB_REF_NAME" --generate-notes \
-            --notes "Upload \`$ARCHIVE\` under Admin → Extensions (Calagopus 1.2.11 or newer, heavy image). The same archive works on x64 and Arm64 panels. See INSTALL.md."
+          cd dist
+          sha256sum "$ARCHIVE" > "$ARCHIVE.sha256"
+          # --clobber: re-running the job replaces the files instead of failing
+          gh release upload "$TAG" "$ARCHIVE" "$ARCHIVE.sha256" --clobber --repo "$GITHUB_REPOSITORY"
