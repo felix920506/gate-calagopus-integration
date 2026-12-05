@@ -361,10 +361,8 @@ impl GateClient {
         if (300..400).contains(&status) {
             return Err(redirect_error(status, location));
         }
-        if status == 401 || status == 403 {
-            if serde_json::from_str::<ConnectError>(&body).is_err() {
-                return Err(GateError::Unauthorized(status));
-            }
+        if (status == 401 || status == 403) && serde_json::from_str::<ConnectError>(&body).is_err() {
+            return Err(GateError::Unauthorized(status));
         }
         match serde_json::from_str::<ConnectError>(&body) {
             Ok(e) => Err(match e.code.as_str() {

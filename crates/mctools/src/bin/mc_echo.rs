@@ -11,6 +11,7 @@ use mctools::*;
 use serde_json::json;
 use std::net::SocketAddr;
 use tokio::net::{TcpListener, TcpStream};
+use tokio::task::JoinSet;
 
 #[derive(Parser)]
 struct Args {
@@ -61,14 +62,14 @@ async fn handle(mut s: TcpStream, name: String) -> Result<()> {
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
-    let mut tasks = Vec::new();
+    let mut tasks = JoinSet::new();
     for l in args.listen {
         let (addr, name) = l.split_once('=').expect("--listen addr=name");
         let addr: SocketAddr = addr.parse()?;
         let name = name.to_string();
         let listener = TcpListener::bind(addr).await?;
         eprintln!("mc-echo {name} listening on {addr}");
-        tasks.push(tokio::spawn(async move {
+        tasks.spawn(async move {
             loop {
                 let Ok((s, _)) = listener.accept().await else { continue };
                 let n = name.clone();
@@ -78,10 +79,11 @@ async fn main() -> Result<()> {
                     }
                 });
             }
-        }));
+        });
     }
-    for t in tasks {
-        t.await?;
+    // the listeners never return: this only ends when one of them panics
+    if let Some(r) = tasks.join_next().await {
+        r?;
     }
     Ok(())
 }

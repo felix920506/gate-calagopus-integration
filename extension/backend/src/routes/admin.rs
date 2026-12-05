@@ -661,7 +661,6 @@ async fn probe_gateway(state: GetState, permissions: GetPermissionManager, Path(
     ApiResponse::new_serialized(probe_and_store(&state, id).await?).ok()
 }
 
-/// Live routes next to what this gateway would get on the next pass.
 /// What the next pass would do to one gateway, as if it were managed.
 struct GatewayDiff {
     name: String,
@@ -697,6 +696,7 @@ async fn gateway_diff(state: &State, id: Uuid) -> Result<GatewayDiff, anyhow::Er
     Ok(GatewayDiff { name: name.0, report, live, desired })
 }
 
+/// Live routes next to what this gateway would get on the next pass.
 async fn diff_gateway(state: GetState, permissions: GetPermissionManager, Path(id): Path<Uuid>) -> ApiResponseResult {
     permissions.has_admin_permission(READ)?;
     let d = gateway_diff(&state, id).await?;

@@ -6,13 +6,13 @@ import { LoadError, Section, useAction, useLoad } from './ui.tsx';
 // every egg is classified automatically and an admin can override the result
 // per egg (here) or per server (the server's Hostnames tab).
 
-export const routingOptions = [
+const routingOptions = [
   { value: 'auto', label: 'Automatic' },
   { value: 'route', label: 'Route' },
   { value: 'exclude', label: 'Exclude' },
 ];
 
-export function RoutingBadge({ routing }: { routing: string }) {
+function RoutingBadge({ routing }: { routing: string }) {
   return (
     <Badge miw='max-content' color={routing === 'route' ? 'green' : 'gray'}>
       {routing === 'route' ? 'routed' : 'excluded'}

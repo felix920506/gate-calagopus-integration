@@ -210,9 +210,9 @@ fn insert_before_catch_all(routes: &mut Vec<LiteRoute>, r: LiteRoute) {
 /// Applies rendered routes to every managed gateway, inner gateways first.
 ///
 /// A hop route only lists next hops that already carry the hostname: a hop
-/// without it would answer with its catch-all, and Gate does not fail over
-/// on that. A hostname no next hop carries yet is deferred (an existing
-/// route is kept as is). Returns the hosts each gateway carries afterwards.
+/// without it would close the connection (or answer with a kept catch-all),
+/// and Gate does not fail over on that. A hostname no next hop carries yet is
+/// deferred (an existing route is kept as is). Returns the hosts each gateway carries afterwards.
 ///
 /// With `removal_limit`, a managed gateway that would lose more hostnames
 /// than that in one pass keeps them all (`held`) until a pass without a limit.

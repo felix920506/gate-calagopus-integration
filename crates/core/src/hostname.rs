@@ -30,7 +30,7 @@ pub fn normalize_hostname(input: &str, reserved: &[String]) -> Result<String, Ho
     if h.len() > 253 {
         return Err(HostnameError::TooLong);
     }
-    if h.contains(|c: char| matches!(c, '*' | '?' | '$' | ':' | '/' | ' ' | '\0')) {
+    if h.contains(['*', '?', '$', ':', '/', ' ', '\0']) {
         return Err(HostnameError::IllegalCharacters);
     }
     let labels: Vec<&str> = h.split('.').collect();

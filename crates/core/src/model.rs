@@ -158,10 +158,10 @@ pub struct Topology {
     #[serde(default)]
     pub hostnames: Vec<Hostname>,
     /// Verbatim routes kept per gateway (e.g. imported globs), rendered after
-    /// managed hostnames and before the catch-all.
+    /// managed hostnames and before any kept catch-all.
     #[serde(default)]
     pub static_routes: BTreeMap<GatewayName, Vec<LiteRoute>>,
-    /// Per-gateway catch-all override.
+    /// A catch-all kept from an import (D19); the panel writes none itself.
     #[serde(default)]
     pub catch_all: BTreeMap<GatewayName, LiteRoute>,
 }

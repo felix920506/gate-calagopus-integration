@@ -25,7 +25,7 @@ pub struct EggKind {
     pub routing: Routing,
 }
 
-pub fn parse(s: &str) -> Option<Routing> {
+fn parse(s: &str) -> Option<Routing> {
     match s {
         "route" => Some(Routing::Route),
         "exclude" => Some(Routing::Exclude),

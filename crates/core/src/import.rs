@@ -284,7 +284,7 @@ pub fn classify(
     }
 
     let mut hosts_on_ingress: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for ((gw, host), _) in &classes {
+    for (gw, host) in classes.keys() {
         if topo.is_ingress(gw) {
             hosts_on_ingress.entry(host.clone()).or_default().push(gw.clone());
         }

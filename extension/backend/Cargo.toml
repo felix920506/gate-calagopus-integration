@@ -25,7 +25,7 @@ utoipa = { workspace = true }
 utoipa-axum = { workspace = true }
 
 # Shared with the gatectl prototype; vendored into backend/vendor by
-# scripts/package-extension.sh.
+# scripts/package-extension.py.
 gate-routing-core = { path = "vendor/gate-routing-core" }
 gate-client = { path = "vendor/gate-client" }
 cloudflare-dns = { path = "vendor/cloudflare-dns" }
