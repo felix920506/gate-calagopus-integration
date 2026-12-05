@@ -40,7 +40,7 @@ survival.play.example.com  CNAME  edge-eu.play.example.com   (DNS-only, created 
 
 You need:
 - Calagopus **1.2.11 or newer** with the `:heavy` image, which compiles extensions;
-- Gate **v0.83.4** on your gateway hosts;
+- Gate **v0.83.4 or newer** on your gateway hosts;
 - a tailnet (Tailscale, or self-hosted Headscale) joining the panel host and the gateways, or a private network they share;
 - a Cloudflare zone;
 - Docker on the machine where you build the archive.

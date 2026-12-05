@@ -23,8 +23,9 @@ manage, including how the panel authenticates on each channel.
 8. [Firewall](#6-firewall)
 9. [Start and verify](#7-start-and-verify)
 10. [Register the gateway in the panel](#8-register-the-gateway-in-the-panel)
-11. [Rotating credentials](#rotating-credentials)
-12. [Troubleshooting](#troubleshooting)
+11. [Updating](#updating)
+12. [Rotating credentials](#rotating-credentials)
+13. [Troubleshooting](#troubleshooting)
 
 ## What runs on a gateway
 
@@ -335,6 +336,28 @@ On save, the panel probes the gateway and records its version, inbound mode
 (direct or PROXY) and trusted proxies. A new gateway starts in **observe**
 mode: the panel shows what it would change and touches nothing until you
 switch it to managed (see [INSTALL.md](../../INSTALL.md)).
+
+## Updating
+
+`compose.yml` uses the `latest` tag of Gate, Caddy and cloudflared. Docker
+doesn't fetch a newer image by itself: a gateway keeps the version it pulled
+until you pull again.
+
+```sh
+docker compose pull caddy cloudflared && docker compose up -d caddy cloudflared
+```
+
+That updates the API front without touching players. Updating Gate
+recreates its container, which drops the players connected to it, so do it
+in a maintenance window, one gateway at a time:
+
+```sh
+docker compose pull gate && docker compose up -d gate
+```
+
+Afterwards, **Gateways → Probe** in the panel should report the new version
+and no error. To go back, set a version tag (for example
+`ghcr.io/minekube/gate:v0.83.4`) in `compose.yml` and run `docker compose up -d`.
 
 ## Rotating credentials
 

@@ -15,7 +15,7 @@ Every path ends the same way. Gateways join in **observe** mode, so the panel on
 ## Requirements
 
 - **Panel:** Calagopus **1.2.11 or newer**, with the `:heavy` image, which compiles extensions.
-- **Gateways:** Gate **v0.83.4** in Lite mode, with Docker Compose on each gateway host.
+- **Gateways:** Gate **v0.83.4 or newer** in Lite mode, with Docker Compose on each gateway host.
 - **DNS:** a Cloudflare zone and a custom API token with `Zone → DNS → Edit` and `Zone → Zone → Read` on that zone.
 - **Control channel:** one of these, so the panel can reach each gateway's API:
   - a tailnet (Tailscale or Headscale) joining the panel host and the gateways; or
@@ -139,7 +139,7 @@ You already have Gate gateways carrying players, and DNS records for their hostn
 
 For each existing Gate instance:
 
-- **Version:** Gate **v0.83.4** is the tested release. The panel shows a warning on older ones. Update in your normal maintenance window, before starting.
+- **Version:** Gate **v0.83.4 or newer** (v0.83.4 is the release the lab tested). The panel shows a warning on older ones. Update in your normal maintenance window, before starting.
 - **Lite mode:** `config.lite.enabled: true`. The panel manages only `lite.routes`, and leaves the rest of the config alone. Gate's full proxy mode isn't supported.
 - **API:** enable it on loopback only. Never expose 8080: Gate's API has no authentication.
 
@@ -264,7 +264,7 @@ The gateway kit changed shape. The base `Caddyfile` now serves only the tailnet 
    2. In the panel, set the new API URL as primary and re-enter the token.
    3. Keep the public URL as the fallback, or remove `enabled/public-https.caddy` and close 8443.
 
-Gate itself is unchanged (v0.83.4), so players aren't affected by any of these steps: only Caddy restarts.
+Gate itself isn't touched, so players aren't affected by any of these steps: only Caddy restarts.
 
 ### Turning features off after upgrading
 
@@ -410,7 +410,7 @@ The kit's file, used unchanged on every gateway. Start it with `docker compose u
 ```yaml
 services:
   gate:
-    image: ghcr.io/minekube/gate:v0.83.4           # the tested release
+    image: ghcr.io/minekube/gate:latest
     network_mode: host
     command: ["--config", "/etc/gate/config.yml"]
     volumes: ["./gate:/etc/gate"]                   # writable: Gate saves the panel's routes here
@@ -418,7 +418,7 @@ services:
     stop_grace_period: 30s
 
   caddy:                                            # the only way into Gate's API
-    image: caddy:2.10.2-alpine
+    image: caddy:latest
     network_mode: host
     env_file: .env
     volumes:
@@ -431,7 +431,7 @@ services:
 
   cloudflared:                                      # only with --profile tunnel
     profiles: [tunnel]
-    image: cloudflare/cloudflared:2025.11.1
+    image: cloudflare/cloudflared:latest
     network_mode: host
     command: ["tunnel", "--no-autoupdate", "run"]
     environment:
@@ -628,14 +628,14 @@ For [path B](#b-add-to-an-existing-setup): if Gate already runs from its own com
 ```yaml
 services:
   gate:                                             # your existing service, unchanged
-    image: ghcr.io/minekube/gate:v0.83.4
+    image: ghcr.io/minekube/gate:latest
     network_mode: host
     command: ["--config", "/etc/gate/config.yml"]
     volumes: ["./gate:/etc/gate"]
     restart: unless-stopped
 
   caddy:                                            # added
-    image: caddy:2.10.2-alpine
+    image: caddy:latest
     network_mode: host                              # needs to reach Gate's API on 127.0.0.1:8080
     env_file: .env                                  # GATE_API_TOKEN, and the channel settings
     volumes:

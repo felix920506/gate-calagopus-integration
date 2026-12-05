@@ -17,7 +17,7 @@ gateway to *managed*, and so you can step back at any point (see
 | | |
 |---|---|
 | Panel | Calagopus **1.2.11 or newer**, `:heavy` image (it compiles extensions). One primary process runs the background sync (`APP_PRIMARY`); others only serve the API. |
-| Gateways | Gate **v0.83.4** (pinned in [`gate/compose.yml`](gate/compose.yml); older versions get a warning in the panel) in Lite mode. |
+| Gateways | Gate **v0.83.4 or newer** in Lite mode ([`gate/compose.yml`](gate/compose.yml) uses `latest`; older versions get a warning in the panel). |
 | DNS | A Cloudflare zone, and a [custom API token](#cloudflare-token). |
 | Network | Every gateway can reach the node addresses of the servers it routes to (or a set `gate_backend_host`). |
 | Control channel | A tailnet ([Tailscale](https://tailscale.com) or self-hosted [Headscale](https://headscale.net)) with the panel host and every gateway on it. Optionally, for the fallback, a Cloudflare account with Zero Trust (free plan is enough), or a public port on each gateway. See [Control channels](#control-channels). |

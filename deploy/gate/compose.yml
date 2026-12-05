@@ -9,8 +9,8 @@
 #                                               (also cp cloudflare-tunnel.caddy enabled/)
 services:
   gate:
-    # Pinned: the panel integration was tested against this release.
-    image: ghcr.io/minekube/gate:v0.83.4
+    # Tested with v0.83.4; the panel warns about older versions.
+    image: ghcr.io/minekube/gate:latest
     network_mode: host
     command: ["--config", "/etc/gate/config.yml"]
     # Writable: the panel's applies are persisted here (the file is rewritten
@@ -20,7 +20,7 @@ services:
     stop_grace_period: 30s
 
   caddy:
-    image: caddy:2.10.2-alpine
+    image: caddy:latest
     network_mode: host
     env_file: .env
     volumes:
@@ -33,7 +33,7 @@ services:
 
   cloudflared:
     profiles: [tunnel]
-    image: cloudflare/cloudflared:2025.11.1
+    image: cloudflare/cloudflared:latest
     network_mode: host
     command: ["tunnel", "--no-autoupdate", "run"]
     environment:
