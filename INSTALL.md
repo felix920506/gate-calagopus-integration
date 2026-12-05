@@ -27,7 +27,7 @@ Every path ends the same way. Gateways join in **observe** mode, so the panel on
 
 ## Get the archive (all paths)
 
-Download `dev_felix920506_gaterouting.c7s.zip` from the [latest release](https://github.com/felix920506/gate-calagopus-integration/releases/latest). It is the same file for x64 and Arm64 panels: the panel compiles it on upload. Or build it yourself (Python 3.11+):
+Download `dev_felix920506_gaterouting-<version>.c7s.zip` (for example `dev_felix920506_gaterouting-0.1.2.c7s.zip`) from the [latest release](https://github.com/felix920506/gate-calagopus-integration/releases/latest). It is the same file for x64 and Arm64 panels: the panel compiles it on upload. Or build it yourself (Python 3.11+):
 
 ```sh
 git clone https://github.com/felix920506/gate-calagopus-integration
@@ -187,6 +187,7 @@ Same as [A3](#a3-install-the-extension): back up the database, upload the archiv
 
    - **DNS:** an existing CNAME at an imported name is adopted. An A/AAAA record at that name that points at the edge target is converted to a CNAME (STUDY D13). Any other record at that name is reported as a **conflict** and left alone.
    - **Records the panel didn't create** are never edited or deleted, apart from that adoption.
+   - **Removing a kept route later:** use **Gateways → Kept routes**. Deleting it from the gateway's `config.yml` has no effect once the gateway is managed, because the panel writes its whole route list back on every pass.
 3. **Review until the diff is empty or expected:**
    - **Gateways → Diff** for each gateway;
    - **Overview → Preview next pass**;

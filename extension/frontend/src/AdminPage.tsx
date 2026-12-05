@@ -604,6 +604,75 @@ function LanCertificate({ form, setForm }: { form: Json; setForm: (f: Json) => v
   );
 }
 
+/** Routes kept verbatim on each gateway (from an import), and imported catch-alls. */
+function KeptRoutes({ gateways, reload }: { gateways: Json[]; reload: () => void }) {
+  const action = useAction();
+  const rows = gateways.flatMap((g: Json) => [
+    ...(g.static_routes ?? []).map((r: Json) => ({ g, kind: 'static', position: r.position, route: r.route })),
+    ...(g.catch_all ? [{ g, kind: 'catch-all', position: null, route: g.catch_all }] : []),
+  ]);
+  const list = (v: unknown) => [v].flat().filter(Boolean).join(', ');
+  return (
+    <Section title='Kept routes'>
+      {action.feedback}
+      <Text size='sm' c='dimmed'>
+        Routes the panel keeps as they are, from an import: globs, routes to backends that are not a server, and your own
+        catch-all. On a managed gateway the panel writes its whole route list on every pass, so deleting one of these from
+        Gate&apos;s config.yml has no effect: remove it here.
+      </Text>
+      {rows.length === 0 ? (
+        <Text size='sm'>None.</Text>
+      ) : (
+        <Table striped>
+          <Table.Thead>
+            <Table.Tr>
+              <Table.Th>Gateway</Table.Th>
+              <Table.Th>Host</Table.Th>
+              <Table.Th>Backend</Table.Th>
+              <Table.Th>Kind</Table.Th>
+              <Table.Th />
+            </Table.Tr>
+          </Table.Thead>
+          <Table.Tbody>
+            {rows.map((r) => (
+              <Table.Tr key={`${r.g.uuid}-${r.kind}-${r.position}`}>
+                <Table.Td>{r.g.name}</Table.Td>
+                <Table.Td>{list(r.route.host)}</Table.Td>
+                <Table.Td>{list(r.route.backend)}</Table.Td>
+                <Table.Td>{r.kind}</Table.Td>
+                <Table.Td>
+                  <Button
+                    size='xs'
+                    variant='subtle'
+                    color='red'
+                    loading={action.busy}
+                    onClick={() =>
+                      window.confirm(
+                        `Remove the route ${list(r.route.host)} from ${r.g.name}?` +
+                          (r.g.mode === 'managed' ? ' The next pass removes it from the gateway.' : ''),
+                      ) &&
+                      action.run(async () => {
+                        await api.del(
+                          r.kind === 'static'
+                            ? `/gateways/${r.g.uuid}/static-routes/${r.position}`
+                            : `/gateways/${r.g.uuid}/catch-all`,
+                        );
+                        reload();
+                      }, 'Route removed.')
+                    }
+                  >
+                    Remove
+                  </Button>
+                </Table.Td>
+              </Table.Tr>
+            ))}
+          </Table.Tbody>
+        </Table>
+      )}
+    </Section>
+  );
+}
+
 function Gateways() {
   const gateways = useLoad<Json[]>(() => api.get('/gateways'));
   const nodes = useLoad<Json[]>(() => api.get('/nodes'));
@@ -814,6 +883,8 @@ function Gateways() {
           </Table.Tbody>
         </Table>
       </Section>
+
+      <KeptRoutes gateways={gateways.data ?? []} reload={gateways.reload} />
 
       {editing && (
         <Section title={editing === 'new' ? 'Add gateway' : `Edit ${form.name}`}>

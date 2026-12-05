@@ -219,6 +219,24 @@ imp=$(body POST $A/import/scan)
 check "scan classifies the live routes" "$(echo "$imp" | jq -r '.plan.hostnames|length')" "4"
 check "nothing blocked" "$(echo "$imp" | jq -r .committable)" "true"
 
+echo "== kept routes: an imported glob and catch-all, removed in the panel"
+# stored as an import stores them
+psql_panel "insert into gate_static_routes (gateway_uuid, position, route, source) values ('$IN3', 0, '{\"host\":\"*.legacy.play.example.com\",\"backend\":\"10.40.0.101:25565\"}', 'imported')"
+psql_panel "insert into gate_catch_alls (gateway_uuid, route) values ('$IN3', '{\"host\":\"*\",\"backend\":\"127.0.0.1:1\",\"fallback\":{\"motd\":\"own catch-all\"}}')"
+body POST $A/sync >/dev/null
+kept=$(body GET $A/gateways | jq -c '.[]|select(.name=="gw-in-3")|{s:.static_routes,c:.catch_all}')
+check "gateway list shows the kept routes" "$kept" '"host":"*.legacy.play.example.com"'
+check "...and the catch-all" "$kept" '"own catch-all"'
+check "the glob routes" "$(ping 10.10.0.13:25565 --host old.legacy.play.example.com --login)" "ams-skyblock"
+check "the operator's catch-all answers" "$(ping 10.10.0.13:25565 --host nope.play.example.com)" "own catch-all"
+check "removing the static route" "$(api DELETE $A/gateways/$IN3/static-routes/0)" "HTTP 200"
+check "...a second time is a 404" "$(api DELETE $A/gateways/$IN3/static-routes/0)" "HTTP 404"
+check "removing the catch-all" "$(api DELETE $A/gateways/$IN3/catch-all)" "HTTP 200"
+body POST $A/sync >/dev/null
+check "the glob is gone from the gateway" "$(ping 10.10.0.13:25565 --host old.legacy.play.example.com)" "unexpected end of file"
+check "...and so is the catch-all" "$(ping 10.10.0.13:25565 --host nope.play.example.com)" "unexpected end of file"
+check "skyblock still routes" "$(ping 10.10.0.13:25565 --host skyblock.play.example.com --login)" "ams-skyblock"
+
 echo "== safety: installation tags, secrets, invalid hostnames"
 INST=$(body GET $A/settings | jqr .instance_id)
 check "installation id is set" "${#INST}" "8"

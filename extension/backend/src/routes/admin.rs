@@ -40,6 +40,8 @@ pub fn router(state: &State) -> OpenApiRouter<State> {
         .route("/gateways/{id}/probe", post(probe_gateway))
         .route("/gateways/{id}/diff", get(diff_gateway))
         .route("/gateways/{id}/mode", post(set_gateway_mode))
+        .route("/gateways/{id}/static-routes/{position}", axum::routing::delete(delete_static_route))
+        .route("/gateways/{id}/catch-all", axum::routing::delete(delete_catch_all))
         .route("/links", get(list_links).put(put_links))
         .route("/targets", get(list_targets).post(create_target))
         .route("/targets/{id}", put(update_target).delete(delete_target))
@@ -185,6 +187,21 @@ async fn put_settings(
 async fn list_gateways(state: GetState, permissions: GetPermissionManager) -> ApiResponseResult {
     permissions.has_admin_permission(READ)?;
     let policy = settings::load(&state).await?.1.fallbacks;
+    // routes the panel keeps verbatim (imported), which only the panel can remove
+    let mut statics: BTreeMap<Uuid, Vec<serde_json::Value>> = BTreeMap::new();
+    let rows: Vec<(Uuid, i32, serde_json::Value, String)> =
+        sqlx::query_as("SELECT gateway_uuid, position, route, source FROM gate_static_routes ORDER BY gateway_uuid, position")
+            .fetch_all(state.database.read())
+            .await?;
+    for (gw, position, route, source) in rows {
+        statics.entry(gw).or_default().push(json!({ "position": position, "route": route, "source": source }));
+    }
+    let catch_alls: BTreeMap<Uuid, serde_json::Value> =
+        sqlx::query_as::<_, (Uuid, serde_json::Value)>("SELECT gateway_uuid, route FROM gate_catch_alls")
+            .fetch_all(state.database.read())
+            .await?
+            .into_iter()
+            .collect();
     let out: Vec<_> = db::gateways(state.database.read())
         .await?
         .into_iter()
@@ -193,6 +210,8 @@ async fn list_gateways(state: GetState, permissions: GetPermissionManager) -> Ap
             let mut v = serde_json::to_value(&g).unwrap_or_default();
             v["fallback_active"] = json!(g.fallback_kind.is_some() && off.is_none());
             v["fallback_off_reason"] = json!(off);
+            v["static_routes"] = json!(statics.get(&g.uuid).cloned().unwrap_or_default());
+            v["catch_all"] = json!(catch_alls.get(&g.uuid));
             v
         })
         .collect();
@@ -587,6 +606,52 @@ async fn delete_gateway(
     sqlx::query("DELETE FROM gate_gateways WHERE uuid = $1").bind(id).execute(state.database.write()).await.map_err(map_unique)?;
     drop(hold);
     activity.log("gate-routing:gateway.delete", json!({ "uuid": id })).await;
+    reconciler::kick();
+    ApiResponse::new_serialized(json!({})).ok()
+}
+
+/// Removes a route kept verbatim on a gateway (an imported glob, a route to
+/// an unknown backend, ...). A managed gateway is the panel's to write, so
+/// deleting the route from Gate's config.yml would only see it written back.
+async fn delete_static_route(
+    state: GetState,
+    permissions: GetPermissionManager,
+    activity: GetAdminActivityLogger,
+    Path((id, position)): Path<(Uuid, i32)>,
+) -> ApiResponseResult {
+    permissions.has_admin_permission(INFRA)?;
+    let hold = reconciler::hold_passes(&state).await?;
+    let removed: Option<(serde_json::Value,)> =
+        sqlx::query_as("DELETE FROM gate_static_routes WHERE gateway_uuid = $1 AND position = $2 RETURNING route")
+            .bind(id)
+            .bind(position)
+            .fetch_optional(state.database.write())
+            .await?;
+    drop(hold);
+    let Some((route,)) = removed else {
+        return Err(bad("static route not found").with_status(axum::http::StatusCode::NOT_FOUND));
+    };
+    activity.log("gate-routing:static-route.delete", json!({ "gateway": id, "route": route })).await;
+    reconciler::kick();
+    ApiResponse::new_serialized(json!({})).ok()
+}
+
+/// Removes the catch-all kept from a gateway's imported config. Without one,
+/// Gate closes connections for unknown hostnames without answering (D19).
+async fn delete_catch_all(
+    state: GetState,
+    permissions: GetPermissionManager,
+    activity: GetAdminActivityLogger,
+    Path(id): Path<Uuid>,
+) -> ApiResponseResult {
+    permissions.has_admin_permission(INFRA)?;
+    let hold = reconciler::hold_passes(&state).await?;
+    let n = sqlx::query("DELETE FROM gate_catch_alls WHERE gateway_uuid = $1").bind(id).execute(state.database.write()).await?;
+    drop(hold);
+    if n.rows_affected() == 0 {
+        return Err(bad("no catch-all kept on this gateway").with_status(axum::http::StatusCode::NOT_FOUND));
+    }
+    activity.log("gate-routing:catch-all.delete", json!({ "gateway": id })).await;
     reconciler::kick();
     ApiResponse::new_serialized(json!({})).ok()
 }
