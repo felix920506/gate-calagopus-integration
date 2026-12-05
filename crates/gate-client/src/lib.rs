@@ -35,6 +35,11 @@ pub enum GateError {
     #[error("unauthorized (HTTP {0}); check the gateway API token, that the API front allows the panel's IP, and any Cloudflare Access service token")]
     Unauthorized(u16),
     /// A reverse proxy in front of the API answered, but Gate behind it did not.
+    /// The API URL answered with a redirect that is not Cloudflare Access's
+    /// login page, e.g. Caddy sending `http://` on port 80 to HTTPS (308).
+    /// The client never follows it (the token would go along).
+    #[error("the API URL redirects (HTTP {status}) to {location}; set the API URL to the address that actually serves the API (often https:// and the channel's port, e.g. :8443)")]
+    Redirected { status: u16, location: String },
     #[error("the API front answered HTTP {0} but Gate behind it is not responding; is Gate running on the gateway host?")]
     GateDown(u16),
     /// Cloudflare answered for a tunnel with no connected cloudflared (530 / error 1033).
@@ -52,6 +57,20 @@ pub enum GateError {
     Rpc { code: String, message: String },
     #[error("unexpected response (HTTP {status}): {body}")]
     Unexpected { status: u16, body: String },
+}
+
+/// Cloudflare Access sends a request without a valid service token to its
+/// login page (`<team>.cloudflareaccess.com`): that is an auth failure. Any
+/// other redirect means the API URL points at the wrong address.
+fn redirect_error(status: u16, location: Option<String>) -> GateError {
+    let Some(location) = location else { return GateError::Unauthorized(status) };
+    let host = reqwest::Url::parse(&location).ok().and_then(|u| u.host_str().map(str::to_owned)).unwrap_or_default();
+    if host == "cloudflareaccess.com" || host.ends_with(".cloudflareaccess.com") || location.contains("/cdn-cgi/access/") {
+        return GateError::Unauthorized(status);
+    }
+    // only where it points, not its query (which could carry anything)
+    let shown = location.split(['?', '#']).next().unwrap_or_default().chars().take(200).collect();
+    GateError::Redirected { status, location: shown }
 }
 
 #[derive(Debug, Deserialize)]
@@ -334,13 +353,13 @@ impl GateClient {
         }
         let resp = rb.send().await?;
         let status = resp.status().as_u16();
+        let location = resp.headers().get(reqwest::header::LOCATION).and_then(|v| v.to_str().ok()).map(str::to_owned);
         let body = resp.text().await?;
         if (200..300).contains(&status) {
             return serde_json::from_str(&body).map_err(|_| GateError::Unexpected { status, body });
         }
         if (300..400).contains(&status) {
-            // Cloudflare Access redirects to its login page without a valid service token
-            return Err(GateError::Unauthorized(status));
+            return Err(redirect_error(status, location));
         }
         if status == 401 || status == 403 {
             if serde_json::from_str::<ConnectError>(&body).is_err() {
@@ -505,6 +524,18 @@ mod tests {
         assert!(matches!(c.get_status().await, Err(GateError::GateDown(502))));
         assert!(fseen.lock().unwrap().is_empty());
         assert_eq!(c.channel(), None);
+    }
+
+    #[test]
+    fn only_an_access_login_redirect_is_unauthorized() {
+        let access = "https://team.cloudflareaccess.com/cdn-cgi/access/login/gate-api.example.com?kid=x&redirect_url=%2F";
+        assert!(matches!(redirect_error(302, Some(access.into())), GateError::Unauthorized(302)));
+        assert!(matches!(redirect_error(302, Some("https://gate-api.example.com/cdn-cgi/access/login".into())), GateError::Unauthorized(302)));
+        assert!(matches!(redirect_error(302, None), GateError::Unauthorized(302)));
+        // Caddy's port-80 redirect for an https site, e.g. http://gate.example.com
+        let e = redirect_error(308, Some("https://gate.example.com:8443/minekube.gate.v1.GateService/GetStatus?a=b".into()));
+        assert!(matches!(&e, GateError::Redirected { status: 308, location } if location == "https://gate.example.com:8443/minekube.gate.v1.GateService/GetStatus"), "{e}");
+        assert!(e.to_string().contains("redirects (HTTP 308) to https://gate.example.com:8443/"), "{e}");
     }
 
     #[tokio::test]
