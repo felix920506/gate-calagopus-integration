@@ -594,7 +594,7 @@ Tested with tailcat v0.8.0, the Tokyo VPS gateway and the lab panel.
   - Saved keys keep the addresses and the allowlist stable across restarts and reboots, so no pairing is needed again.
   - A running forwarder hung after the gateway *rebooted*; it had survived a service restart.
   - A watchdog that restarts the forwarder when the probe fails brings it back within one probe interval (F32).
-- **Verdict:** fine for the control channel in a trial (`deploy/tailcat/`). It is too young, with no stability promise and public relays without an SLA, to be the only path in production without your own `derper`. It is not meant for player traffic.
+- **Verdict:** fine for the control channel in a trial (its templates were removed later; a tailnet is the supported path). It is too young, with no stability promise and public relays without an SLA, to be the only path in production without your own `derper`. It is not meant for player traffic.
 
 ### Other options: from documentation, not tested here
 
@@ -618,7 +618,7 @@ Tested with tailcat v0.8.0, the Tokyo VPS gateway and the lab panel.
 
 | # | Finding | Resolution |
 |---|---|---|
-| F32 | A running `tailcat forward` does not recover when the serving peer reboots (v0.8.0); a new one connects immediately. | A watchdog timer probes the API through the forwarder and restarts it (`deploy/tailcat/`). |
+| F32 | A running `tailcat forward` does not recover when the serving peer reboots (v0.8.0); a new one connects immediately. | A watchdog timer probed the API through the forwarder and restarted it (templates since removed). |
 | F33 | For hops across NAT, the overlay must keep a stable source IP per peer, or the PROXY-protocol trust list loses its meaning. | Prefer routed overlays (Tailscale/Headscale, ZeroTier) to relaying proxies (Pangolin) for gateway hops. |
 
 ## 19. Control channels: tailnet first, HTTPS fallback (2026-12-03)

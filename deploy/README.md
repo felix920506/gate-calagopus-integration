@@ -110,10 +110,6 @@ The step-by-step gateway guide, including authentication on each channel, verifi
 
 Gate rewrites `config.yml` whenever the panel applies routes (`persist`, on by default), so a restarted gateway comes back with its last routes. The file is written in expanded form with comments removed: keep your template elsewhere. Only `lite.routes` is ever changed by the panel.
 
-### Alternative: Tailcat
-
-[Tailcat](https://github.com/tailscale/tailcat) also works for the control channel without an account or coordination server; templates are in [`tailcat/`](tailcat/). It was tested on a VPS gateway, but it is young (v0.8), its public relays have no SLA, and a running forwarder needs a watchdog to recover from a gateway reboot (STUDY F32). Prefer a tailnet; see STUDY §18.
-
 ## 2. Install the extension
 
 1. Build the archive: `scripts/package-extension.py` → `dist/dev_felix920506_gaterouting.c7s.zip`.

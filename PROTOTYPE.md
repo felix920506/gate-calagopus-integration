@@ -20,7 +20,7 @@ Only Docker is needed: Rust builds run inside `rust:1-slim-bookworm` (`scripts/c
 | `extension/` | The Calagopus extension, in the archive layout: `Metadata.toml`, `backend/` (Rust), `frontend/` (React), `migrations/`. |
 | `scripts/package-extension.py` | Builds `dist/dev_felix920506_gaterouting.c7s.zip`, vendoring the four shared crates into `backend/vendor/`. |
 | `scripts/ext-dev-build.sh` | Dev loop: compiles the panel with the extension in a container made from the heavy image (about a minute per change). |
-| `deploy/` | Trial runbook, plus gateway host templates: Gate config for ingress and inner gateways, Caddy (token on the tailnet, tunnel and public doors), compose with an optional cloudflared, nftables, a tailnet policy fragment, the Cloudflare Tunnel setup script, and the Tailcat alternative. |
+| `deploy/` | Trial runbook, plus gateway host templates: Gate config for ingress and inner gateways, Caddy (token on the tailnet, tunnel and public doors), compose with an optional cloudflared, nftables, a tailnet policy fragment, and the Cloudflare Tunnel setup script. |
 | `lab/` | Compose lab, Gate bootstrap configs, panel seed, and the `lab.sh`, `ext-e2e.sh` and other check scripts. |
 
 ## The extension
