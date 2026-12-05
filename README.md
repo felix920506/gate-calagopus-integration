@@ -28,7 +28,7 @@ survival.play.example.com  CNAME  edge-eu.play.example.com   (DNS-only, created 
 
 - **Hostnames:** each hostname belongs to a server and points (CNAME) at an *edge target*, the DNS name of one or more ingress gateways.
 - **Routes:** for every gateway, the extension computes the path to the server's node, renders that gateway's `lite.routes` and applies them through Gate's API, inner gateways first.
-- **Control channel:** the panel reaches each gateway's API over a Tailscale or Headscale tailnet, so gateways need no open API port. When the panel and the gateways share a private network, a LAN channel can be used instead: self-signed TLS, where each side trusts only the other's certificates. An HTTPS fallback (a Cloudflare Tunnel behind Access, or a public port) is used only when the primary path is down.
+- **Control channel:** the panel reaches each gateway's API over a Tailscale or Headscale tailnet, so gateways need no open API port. When the panel and the gateways share a private network, a LAN channel can be used instead: self-signed TLS, where each side trusts only the other's certificates.
 - **Observe before managing:** a gateway starts in *observe* mode, where the panel only shows what it would change. Switch it to *managed* when the diff looks right.
 - **Safety nets:**
   - DNS records are tagged with the installation id, and records the panel didn't create are never touched.
@@ -54,7 +54,7 @@ You need:
    ```
 
    This needs only Python 3.11+, and the panel does the compiling. The archive is source, so the same file works on x64 and Arm64 panels; CI builds it into the panel on both on every push.
-2. **Set up the gateway hosts** from [`deploy/gate/`](deploy/gate/), following [its guide](deploy/gate/README.md). There are templates for ingress and inner gateways. Gate's API has no authentication of its own, so a Caddy front checks a bearer token on every channel: the tailnet or a LAN (mutual TLS, set up with [`deploy/gate/lan-tls.sh`](deploy/gate/lan-tls.sh)), and optionally a Cloudflare Tunnel ([`deploy/cloudflare/gate-api-tunnel.sh`](deploy/cloudflare/gate-api-tunnel.sh) sets it up) or a public HTTPS port.
+2. **Set up the gateway hosts** from [`deploy/gate/`](deploy/gate/), following [its guide](deploy/gate/README.md). There are templates for ingress and inner gateways. Gate's API has no authentication of its own, so a Caddy front checks a bearer token on either channel: the tailnet or a LAN (mutual TLS, set up with [`deploy/gate/lan-tls.sh`](deploy/gate/lan-tls.sh)).
 3. **Back up the panel database,** then upload the archive under **Admin → Extensions**. The panel compiles it in the background (a few minutes) and restarts onto the new binary.
 4. **Configure** under Admin → Extensions → Gate Routing → Configure:
    1. settings and the Cloudflare token;

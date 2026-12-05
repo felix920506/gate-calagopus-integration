@@ -8,8 +8,8 @@
 	}
 }
 
-# The only way into Gate's API (STUDY D15). Gate listens on 127.0.0.1:8080
-# with no authentication; every channel below also requires the bearer token.
+# The only way into Gate's API. Gate listens on 127.0.0.1:8080 with no
+# authentication; every channel below also requires the bearer token.
 
 # Primary channel: the tailnet. Plain HTTP: WireGuard already encrypts and
 # authenticates both ends, and the tailnet policy decides who may connect
@@ -27,9 +27,7 @@ http://:8444 {
 	respond "unauthorized" 401
 }
 
-# Optional channels, each off until its file is copied into enabled/ (D18):
-#   lan-https.caddy          LAN primary (mutual TLS)        :8446
-#   cloudflare-tunnel.caddy  Cloudflare Tunnel fallback      127.0.0.1:8445
-#   public-https.caddy       public HTTPS fallback           :8443
-# Remove a file and run `docker compose restart caddy` to turn it off again.
+# The LAN channel instead of the tailnet: copy lan-https.caddy into enabled/
+# (mutual TLS on :8446). Remove it and run `docker compose restart caddy` to
+# turn it off again.
 import /etc/caddy/enabled/*.caddy

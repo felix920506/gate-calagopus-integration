@@ -2,22 +2,14 @@
 //! (`POST /minekube.gate.v1.GateService/<Rpc>`, `application/json`).
 //! No protobuf toolchain is needed.
 //!
-//! A gateway can have two API endpoints (STUDY D15): the primary, normally
-//! on the tailnet, and an optional HTTPS fallback (a public API front, or a
-//! Cloudflare Tunnel behind Access). The fallback is used only when the
-//! primary cannot be reached at all; an answer from the primary, even an
-//! error, is final, so a misconfigured primary is never masked.
-//!
-//! An endpoint on a private LAN can use self-signed TLS instead (D17, see
-//! [`tls`]): it trusts only the gateway's own certificate(s) and presents
-//! the panel's client certificate.
+//! A gateway's API is reached over a tailnet (Tailscale or Headscale), or on
+//! a private LAN with self-signed TLS (D17, see [`tls`]): the panel trusts
+//! only the gateway's own certificate(s) and presents its client certificate.
 
 pub mod tls;
 
 use gate_routing_core::route::LiteRoute;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
-use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::Arc;
 use std::time::Duration;
 use thiserror::Error;
 
@@ -27,24 +19,18 @@ const SERVICE: &str = "minekube.gate.v1.GateService";
 pub enum GateError {
     #[error("transport: {}", explain(.0))]
     Transport(#[from] reqwest::Error),
-    /// Neither endpoint could be reached.
-    #[error("primary API unreachable ({primary}); fallback unreachable too ({fallback})")]
-    BothUnreachable { primary: String, fallback: String },
     /// The API front (e.g. Caddy) refuses a wrong token and a disallowed
     /// source address alike.
-    #[error("unauthorized (HTTP {0}); check the gateway API token, that the API front allows the panel's IP, and any Cloudflare Access service token")]
+    #[error("unauthorized (HTTP {0}); check the gateway API token and that the API front allows the panel's IP")]
     Unauthorized(u16),
-    /// A reverse proxy in front of the API answered, but Gate behind it did not.
-    /// The API URL answered with a redirect that is not Cloudflare Access's
-    /// login page, e.g. Caddy sending `http://` on port 80 to HTTPS (308).
-    /// The client never follows it (the token would go along).
-    #[error("the API URL redirects (HTTP {status}) to {location}; set the API URL to the address that actually serves the API (often https:// and the channel's port, e.g. :8443)")]
+    /// The API URL answered with a redirect, e.g. Caddy sending `http://` on
+    /// port 80 to HTTPS (308). The client never follows it (the token would
+    /// go along).
+    #[error("the API URL redirects (HTTP {status}) to {location}; set the API URL to the address that actually serves the API (often https:// and the channel's port, e.g. :8446)")]
     Redirected { status: u16, location: String },
+    /// A reverse proxy in front of the API answered, but Gate behind it did not.
     #[error("the API front answered HTTP {0} but Gate behind it is not responding; is Gate running on the gateway host?")]
     GateDown(u16),
-    /// Cloudflare answered for a tunnel with no connected cloudflared (530 / error 1033).
-    #[error("Cloudflare cannot reach the gateway's tunnel ({0}); is cloudflared running on the gateway host?")]
-    TunnelDown(String),
     /// `if_match` did not match the current version (someone else wrote).
     #[error("config version changed concurrently")]
     StaleVersion,
@@ -59,15 +45,11 @@ pub enum GateError {
     Unexpected { status: u16, body: String },
 }
 
-/// Cloudflare Access sends a request without a valid service token to its
-/// login page (`<team>.cloudflareaccess.com`): that is an auth failure. Any
-/// other redirect means the API URL points at the wrong address.
+/// A redirect means the API URL points at the wrong address.
 fn redirect_error(status: u16, location: Option<String>) -> GateError {
-    let Some(location) = location else { return GateError::Unauthorized(status) };
-    let host = reqwest::Url::parse(&location).ok().and_then(|u| u.host_str().map(str::to_owned)).unwrap_or_default();
-    if host == "cloudflareaccess.com" || host.ends_with(".cloudflareaccess.com") || location.contains("/cdn-cgi/access/") {
-        return GateError::Unauthorized(status);
-    }
+    let Some(location) = location else {
+        return GateError::Redirected { status, location: "(no Location header)".into() };
+    };
     // only where it points, not its query (which could carry anything)
     let shown = location.split(['?', '#']).next().unwrap_or_default().chars().take(200).collect();
     GateError::Redirected { status, location: shown }
@@ -153,11 +135,10 @@ fn builder() -> reqwest::ClientBuilder {
         .redirect(reqwest::redirect::Policy::none())
 }
 
-/// One way to reach a gateway's API.
+/// How to reach a gateway's API.
 #[derive(Debug, Clone)]
 pub struct Endpoint {
     base: String,
-    headers: Vec<(String, String)>,
     /// Its own HTTP client when it uses LAN TLS (pinned certificates and a
     /// client certificate); otherwise the shared one.
     http: Option<reqwest::Client>,
@@ -165,7 +146,7 @@ pub struct Endpoint {
 
 impl Endpoint {
     pub fn new(base_url: &str) -> Self {
-        Self { base: base_url.trim_end_matches('/').to_string(), headers: vec![], http: None }
+        Self { base: base_url.trim_end_matches('/').to_string(), http: None }
     }
 
     /// LAN TLS (D17): trust only the certificates in `trusted_pem` (the
@@ -189,14 +170,6 @@ impl Endpoint {
         }
         self.http = Some(b.build().map_err(|e| chain(&e))?);
         Ok(self)
-    }
-
-    /// Adds a Cloudflare Access service token (for an API published through
-    /// a Cloudflare Tunnel). Sent only to this endpoint.
-    pub fn cloudflare_access(mut self, client_id: &str, client_secret: &str) -> Self {
-        self.headers.push(("CF-Access-Client-Id".into(), client_id.into()));
-        self.headers.push(("CF-Access-Client-Secret".into(), client_secret.into()));
-        self
     }
 
     pub fn url(&self) -> &str {
@@ -241,102 +214,26 @@ pub fn check_api_url(url: &str) -> Result<(), String> {
     }
 }
 
-/// Which endpoint answered last.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Channel {
-    Primary,
-    Fallback,
-}
-
-const NONE: u8 = 0;
-const PRIMARY: u8 = 1;
-const FALLBACK: u8 = 2;
-
 #[derive(Debug, Clone)]
 pub struct GateClient {
-    primary: Endpoint,
-    fallback: Option<Endpoint>,
+    endpoint: Endpoint,
     token: Option<String>,
     http: reqwest::Client,
-    /// Shared by clones. Once the primary has been unreachable, this client
-    /// goes straight to the fallback; build a new client (one per pass) to
-    /// try the primary again.
-    state: Arc<State>,
-}
-
-#[derive(Debug, Default)]
-struct State {
-    last: AtomicU8,
-    primary_down: std::sync::Mutex<Option<String>>,
 }
 
 impl GateClient {
     /// Fails only if the HTTP client cannot be built (e.g. no TLS roots).
     pub fn new(base_url: &str, token: Option<String>) -> Result<Self, GateError> {
-        Self::with_endpoints(Endpoint::new(base_url), None, token)
+        Self::with_endpoint(Endpoint::new(base_url), token)
     }
 
-    /// A client with an optional fallback. The bearer token goes to both.
-    pub fn with_endpoints(primary: Endpoint, fallback: Option<Endpoint>, token: Option<String>) -> Result<Self, GateError> {
+    pub fn with_endpoint(endpoint: Endpoint, token: Option<String>) -> Result<Self, GateError> {
         let http = builder().build()?;
-        Ok(Self { primary, fallback, token, http, state: Arc::default() })
-    }
-
-    /// The endpoint that answered the last call, if any did.
-    pub fn channel(&self) -> Option<Channel> {
-        match self.state.last.load(Ordering::Relaxed) {
-            PRIMARY => Some(Channel::Primary),
-            FALLBACK => Some(Channel::Fallback),
-            _ => None,
-        }
-    }
-
-    /// Why the primary was skipped, when the fallback carried the calls.
-    pub fn primary_error(&self) -> Option<String> {
-        self.state.primary_down.lock().ok().and_then(|g| g.clone())
-    }
-
-    /// An error from a call, with the primary's failure in front when the
-    /// fallback produced it (for display; match on the `GateError` itself).
-    pub fn describe(&self, e: &GateError) -> String {
-        match (e, self.primary_error()) {
-            (GateError::BothUnreachable { .. }, _) | (_, None) => e.to_string(),
-            (_, Some(p)) => format!("primary API unreachable ({p}); fallback: {e}"),
-        }
+        Ok(Self { endpoint, token, http })
     }
 
     async fn call<Req: Serialize, Resp: DeserializeOwned>(&self, rpc: &str, req: &Req) -> Result<Resp, GateError> {
-        let skip_primary = self.fallback.is_some() && self.primary_error().is_some();
-        if !skip_primary {
-            match self.call_at(&self.primary, rpc, req).await {
-                Err(GateError::Transport(e)) if self.fallback.is_some() => {
-                    if let Ok(mut g) = self.state.primary_down.lock() {
-                        *g = Some(explain(&e));
-                    }
-                }
-                r => {
-                    self.state.last.store(if r.is_ok() { PRIMARY } else { NONE }, Ordering::Relaxed);
-                    return r;
-                }
-            }
-        }
-        // Replaying ApplyConfig here is safe even if the primary did apply it
-        // before failing: the version check turns the replay into StaleVersion,
-        // and the caller re-reads and re-applies the same routes.
-        let fallback = self.fallback.as_ref().expect("checked above");
-        let r = self.call_at(fallback, rpc, req).await;
-        self.state.last.store(if r.is_ok() { FALLBACK } else { NONE }, Ordering::Relaxed);
-        match r {
-            Err(GateError::Transport(e)) => Err(GateError::BothUnreachable {
-                primary: self.primary_error().unwrap_or_default(),
-                fallback: explain(&e),
-            }),
-            r => r,
-        }
-    }
-
-    async fn call_at<Req: Serialize, Resp: DeserializeOwned>(&self, ep: &Endpoint, rpc: &str, req: &Req) -> Result<Resp, GateError> {
+        let ep = &self.endpoint;
         let mut rb = ep
             .http
             .as_ref()
@@ -345,9 +242,6 @@ impl GateClient {
             .header("Content-Type", "application/json")
             .header("Connect-Protocol-Version", "1")
             .json(req);
-        for (k, v) in &ep.headers {
-            rb = rb.header(k, v);
-        }
         if let Some(t) = &self.token {
             rb = rb.bearer_auth(t);
         }
@@ -373,7 +267,6 @@ impl GateClient {
                 _ => GateError::Rpc { code: e.code, message: e.message },
             }),
             Err(_) if matches!(status, 502..=504) => Err(GateError::GateDown(status)),
-            Err(_) if status == 530 => Err(GateError::TunnelDown(body.trim().chars().take(80).collect())),
             Err(_) => Err(GateError::Unexpected { status, body }),
         }
     }
@@ -412,7 +305,7 @@ pub async fn fetch_certificate(url: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
+    use std::sync::{Arc, Mutex};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
@@ -481,75 +374,29 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn primary_answers_fallback_unused() {
-        let (p, pseen) = fake(200, STATUS).await;
-        let (f, fseen) = fake(200, STATUS).await;
-        let c = GateClient::with_endpoints(Endpoint::new(&p), Some(Endpoint::new(&f).cloudflare_access("id", "sec")), Some("tok".into())).unwrap();
-        c.get_status().await.unwrap();
-        assert_eq!(c.channel(), Some(Channel::Primary));
-        assert_eq!(pseen.lock().unwrap().len(), 1);
-        assert!(fseen.lock().unwrap().is_empty());
-        let head = pseen.lock().unwrap()[0].to_ascii_lowercase();
-        assert!(head.contains("authorization: bearer tok"));
-        assert!(!head.contains("cf-access"), "Access headers go only to the fallback");
-    }
-
-    #[tokio::test]
-    async fn unreachable_primary_falls_back_and_stays_there() {
-        let p = closed().await;
-        let (f, fseen) = fake(200, STATUS).await;
-        let c = GateClient::with_endpoints(Endpoint::new(&p), Some(Endpoint::new(&f).cloudflare_access("id", "sec")), Some("tok".into())).unwrap();
-        c.get_status().await.unwrap();
-        assert_eq!(c.channel(), Some(Channel::Fallback));
-        assert!(c.primary_error().unwrap().contains("onnect"), "{:?}", c.primary_error());
-        c.clone().get_status().await.unwrap();
-        let seen = fseen.lock().unwrap();
-        assert_eq!(seen.len(), 2);
-        let head = seen[0].to_ascii_lowercase();
-        assert!(head.contains("cf-access-client-id: id") && head.contains("cf-access-client-secret: sec"));
-        assert!(head.contains("authorization: bearer tok"));
-    }
-
-    #[tokio::test]
-    async fn an_answer_from_the_primary_is_final() {
-        let (p, _) = fake(401, "unauthorized").await;
-        let (f, fseen) = fake(200, STATUS).await;
-        let c = GateClient::with_endpoints(Endpoint::new(&p), Some(Endpoint::new(&f)), None).unwrap();
-        assert!(matches!(c.get_status().await, Err(GateError::Unauthorized(401))));
-        let (p, _) = fake(502, "").await;
-        let c = GateClient::with_endpoints(Endpoint::new(&p), Some(Endpoint::new(&f)), None).unwrap();
-        assert!(matches!(c.get_status().await, Err(GateError::GateDown(502))));
-        assert!(fseen.lock().unwrap().is_empty());
-        assert_eq!(c.channel(), None);
-    }
-
     #[test]
-    fn only_an_access_login_redirect_is_unauthorized() {
-        let access = "https://team.cloudflareaccess.com/cdn-cgi/access/login/gate-api.example.com?kid=x&redirect_url=%2F";
-        assert!(matches!(redirect_error(302, Some(access.into())), GateError::Unauthorized(302)));
-        assert!(matches!(redirect_error(302, Some("https://gate-api.example.com/cdn-cgi/access/login".into())), GateError::Unauthorized(302)));
-        assert!(matches!(redirect_error(302, None), GateError::Unauthorized(302)));
+    fn a_redirect_names_where_it_points() {
+        assert!(matches!(redirect_error(302, None), GateError::Redirected { status: 302, .. }));
         // Caddy's port-80 redirect for an https site, e.g. http://gate.example.com
-        let e = redirect_error(308, Some("https://gate.example.com:8443/minekube.gate.v1.GateService/GetStatus?a=b".into()));
-        assert!(matches!(&e, GateError::Redirected { status: 308, location } if location == "https://gate.example.com:8443/minekube.gate.v1.GateService/GetStatus"), "{e}");
-        assert!(e.to_string().contains("redirects (HTTP 308) to https://gate.example.com:8443/"), "{e}");
+        let e = redirect_error(308, Some("https://gate.example.com:8446/minekube.gate.v1.GateService/GetStatus?a=b".into()));
+        assert!(matches!(&e, GateError::Redirected { status: 308, location } if location == "https://gate.example.com:8446/minekube.gate.v1.GateService/GetStatus"), "{e}");
+        assert!(e.to_string().contains("redirects (HTTP 308) to https://gate.example.com:8446/"), "{e}");
     }
 
     #[tokio::test]
-    async fn access_redirect_is_unauthorized_and_both_down_names_both() {
-        let (f, _) = fake(530, "error code: 1033").await;
-        let c = GateClient::with_endpoints(Endpoint::new(&closed().await), Some(Endpoint::new(&f)), None).unwrap();
-        let e = c.get_status().await.unwrap_err();
-        assert!(matches!(e, GateError::TunnelDown(_)));
-        assert!(c.describe(&e).starts_with("primary API unreachable"), "{}", c.describe(&e));
-        let (f, _) = fake(302, "").await;
-        let c = GateClient::with_endpoints(Endpoint::new(&closed().await), Some(Endpoint::new(&f)), None).unwrap();
-        assert!(matches!(c.get_status().await, Err(GateError::Unauthorized(302))));
-        let c = GateClient::with_endpoints(Endpoint::new(&closed().await), Some(Endpoint::new(&closed().await)), None).unwrap();
-        let e = c.get_status().await.unwrap_err();
-        assert!(matches!(e, GateError::BothUnreachable { .. }), "{e}");
+    async fn errors_are_classified() {
+        let (u, _) = fake(401, "unauthorized").await;
+        assert!(matches!(GateClient::new(&u, None).unwrap().get_status().await, Err(GateError::Unauthorized(401))));
+        let (u, _) = fake(502, "").await;
+        assert!(matches!(GateClient::new(&u, None).unwrap().get_status().await, Err(GateError::GateDown(502))));
         let c = GateClient::new(&closed().await, None).unwrap();
         assert!(matches!(c.get_status().await, Err(GateError::Transport(_))));
+    }
+
+    #[tokio::test]
+    async fn sends_the_bearer_token() {
+        let (u, seen) = fake(200, STATUS).await;
+        GateClient::new(&u, Some("tok".into())).unwrap().get_status().await.unwrap();
+        assert!(seen.lock().unwrap()[0].to_ascii_lowercase().contains("authorization: bearer tok"));
     }
 }

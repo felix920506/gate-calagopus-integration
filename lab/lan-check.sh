@@ -122,7 +122,7 @@ check "gateway added with the LAN URL" "$r" "HTTP 200"
 GW=$(echo "$r" | sed '$d' | jq -r .uuid)
 g=$(body GET $A/gateways | jq -c '.[]|select(.name=="gw-lan")')
 check "probed over mutual TLS: Gate version" "$(echo "$g" | jq -c .detected)" '"inbound_mode":"direct"'
-check "...on the primary channel" "$(echo "$g" | jq -r '.last_error // "none"')" "none"
+check "...with no error" "$(echo "$g" | jq -r '.last_error // "none"')" "none"
 
 echo "== nothing else gets in"
 r=$(on_lan -sk -o /dev/null -w '%{http_code}' https://$GW_IP:8446/ ; echo " exit=$?")

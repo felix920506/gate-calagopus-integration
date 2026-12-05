@@ -58,7 +58,6 @@ pub fn last_pass() -> Option<LastPass> {
 /// whose token cannot be decrypted) is left out and shows up as unreachable.
 pub async fn gate_clients(state: &State, rows: &[db::GatewayRow]) -> BTreeMap<String, GateClient> {
     let mut out = BTreeMap::new();
-    let policy = settings::load(state).await.map(|(_, g)| g.fallbacks).unwrap_or_default();
     // the panel's TLS client certificate, if any gateway uses LAN TLS (D17)
     let identity = if rows.iter().any(|g| g.lan_certs.is_some()) {
         match crate::lan::identity(state).await {
@@ -73,29 +72,17 @@ pub async fn gate_clients(state: &State, rows: &[db::GatewayRow]) -> BTreeMap<St
     };
     for g in rows {
         let Ok(token) = decrypt(state, &g.name, "API token", &g.api_token_enc).await else { continue };
-        let Ok(access_secret) = decrypt(state, &g.name, "Access client secret", &g.access_client_secret_enc).await else {
-            continue;
-        };
-        // a fallback switched off here or in Settings is not used at all (D18)
-        let usable = policy.off_reason(g).is_none();
-        let fallback = g.api_fallback_url.as_deref().filter(|u| usable && !u.is_empty()).map(|u| {
-            let ep = Endpoint::new(u);
-            match (g.access_client_id.as_deref().filter(|i| !i.is_empty()), &access_secret) {
-                (Some(id), Some(secret)) => ep.cloudflare_access(id, secret),
-                _ => ep,
-            }
-        });
-        let primary = match g.lan_certs.as_deref() {
+        let endpoint = match g.lan_certs.as_deref() {
             Some(certs) => match Endpoint::new(&g.api_url).lan_tls(certs, identity.as_ref()) {
                 Ok(ep) => ep,
                 Err(e) => {
-                    tracing::error!(gateway = %g.name, "gate routing: LAN TLS for the primary URL: {e}");
+                    tracing::error!(gateway = %g.name, "gate routing: LAN TLS for the API URL: {e}");
                     continue;
                 }
             },
             None => Endpoint::new(&g.api_url),
         };
-        match GateClient::with_endpoints(primary, fallback, token) {
+        match GateClient::with_endpoint(endpoint, token) {
             Ok(c) => {
                 out.insert(g.name.clone(), c);
             }
@@ -118,14 +105,6 @@ async fn decrypt(state: &State, gateway: &str, what: &str, enc: &Option<String>)
     }
 }
 
-/// What a client used, for the gateway row and the log.
-pub fn channel_of(c: &GateClient) -> Option<&'static str> {
-    c.channel().map(|ch| match ch {
-        gate_client::Channel::Primary => "primary",
-        gate_client::Channel::Fallback => "fallback",
-    })
-}
-
 pub fn cloudflare(token: &str, general: &settings::GeneralSettings) -> Option<CloudflareClient> {
     if token.is_empty() {
         return None;
@@ -136,8 +115,7 @@ pub fn cloudflare(token: &str, general: &settings::GeneralSettings) -> Option<Cl
 }
 
 /// Held while an admin change that must not race a pass is written (a
-/// gateway switched to observe, deleted, settings such as the fallback
-/// switches): waits for a running pass to finish and keeps the next one from
+/// gateway switched to observe or deleted): waits for a running pass to finish and keeps the next one from
 /// starting until it is dropped, so the change is never overtaken by a pass
 /// that loaded the old state. Never run a pass while holding it.
 pub struct PassHold {
@@ -229,24 +207,14 @@ async fn pass(state: &State, mode: Mode) -> Result<SyncReport, anyhow::Error> {
             _ if !report.blocked.is_empty() => Some(format!("not applied: {}", report.blocked.join("; "))),
             _ => None,
         };
-        let client = clients.get(&g.name);
-        let channel = client.and_then(channel_of);
-        if channel == Some("fallback") {
-            tracing::warn!(
-                gateway = %g.name,
-                "gate routing: primary API unreachable ({}), used the fallback",
-                client.and_then(|c| c.primary_error()).unwrap_or_default()
-            );
-        }
         sqlx::query(
             "UPDATE gate_gateways SET detected = COALESCE($2, detected), known_hosts = $3, last_sync_at = now(), last_error = $4, \
-             api_channel = $5, known_routes = COALESCE($6, known_routes) WHERE uuid = $1",
+             known_routes = COALESCE($5, known_routes) WHERE uuid = $1",
         )
         .bind(g.uuid)
         .bind(detected.map(|d| serde_json::to_value(d).unwrap_or_default()))
         .bind(&hosts)
         .bind(error)
-        .bind(channel)
         .bind(routes)
         .execute(db)
         .await?;

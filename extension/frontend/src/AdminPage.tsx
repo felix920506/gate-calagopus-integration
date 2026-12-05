@@ -549,11 +549,7 @@ const emptyGateway = {
   name: '',
   api_url: '',
   api_token: '',
-  api_fallback_url: '',
-  access_client_id: '',
-  access_client_secret: '',
   lan_certs: '',
-  fallback_enabled: true,
   upstream_address: '',
   egress_ips: '',
   reach_mode: 'none',
@@ -562,7 +558,7 @@ const emptyGateway = {
 };
 
 // LAN TLS (D17): the gateway's self-signed certificate, the only one the
-// panel accepts on the primary URL. Fetched and confirmed by fingerprint, or
+// panel accepts on the API URL. Fetched and confirmed by fingerprint, or
 // pasted from lan/gateway.crt.
 function LanCertificate({ form, setForm }: { form: Json; setForm: (f: Json) => void }) {
   const action = useAction();
@@ -581,7 +577,7 @@ function LanCertificate({ form, setForm }: { form: Json; setForm: (f: Json) => v
       {action.feedback}
       <Textarea
         label='Gateway certificate (LAN TLS)'
-        description="Self-signed certificate(s) from the gateway's lan/gateway.crt. When set, the primary URL accepts only these and the panel presents its client certificate (Settings). Leave empty for a URL with a public certificate."
+        description="Self-signed certificate(s) from the gateway's lan/gateway.crt. When set, the panel accepts only these on the API URL and the panel presents its client certificate (Settings). Leave empty for a URL with a public certificate."
         placeholder='-----BEGIN CERTIFICATE-----'
         autosize
         minRows={2}
@@ -693,11 +689,7 @@ function Gateways() {
             name: g.name,
             api_url: g.api_url,
             api_token: '',
-            api_fallback_url: g.api_fallback_url ?? '',
-            access_client_id: g.access_client_id ?? '',
-            access_client_secret: '',
             lan_certs: g.lan_certs ?? '',
-            fallback_enabled: g.fallback_enabled,
             upstream_address: g.upstream_address,
             egress_ips: g.egress_ips.join(', '),
             reach_mode: g.reach_mode,
@@ -714,8 +706,6 @@ function Gateways() {
         const body = {
           ...form,
           api_token: form.api_token === '' && editing !== 'new' ? undefined : form.api_token,
-          access_client_secret:
-            form.access_client_secret === '' && editing !== 'new' ? undefined : form.access_client_secret,
           egress_ips: form.egress_ips
             .split(/[\s,]+/)
             .map((s) => s.trim())
@@ -767,27 +757,11 @@ function Gateways() {
                 <Table.Td>
                   {g.api_url}
                   {g.has_token ? ' (token set)' : ''}
-                  {g.api_fallback_url && (
-                    <Text size='xs' c='dimmed' td={g.fallback_active ? undefined : 'line-through'}>
-                      fallback {g.api_fallback_url}
-                      {g.has_access_secret ? ' (Access token set)' : ''}
-                    </Text>
-                  )}
-                  {g.fallback_off_reason && (
-                    <Text size='xs' c='orange'>
-                      fallback not used: {g.fallback_off_reason}
-                    </Text>
-                  )}
                   {g.lan_fingerprints?.length > 0 && (
                     <Text size='xs' c='dimmed' title={g.lan_fingerprints.join('\n')}>
                       LAN TLS, pinned {g.lan_fingerprints[0].slice(0, 23)}…
                       {g.lan_fingerprints.length > 1 ? ` (+${g.lan_fingerprints.length - 1})` : ''}
                     </Text>
-                  )}
-                  {g.api_channel === 'fallback' && (
-                    <Badge miw='max-content' color='yellow' title='The primary API was unreachable in the last pass'>
-                      via fallback
-                    </Badge>
                   )}
                 </Table.Td>
                 <Table.Td>{g.upstream_address}</Table.Td>
@@ -892,7 +866,7 @@ function Gateways() {
             <TextInput label='Name' value={form.name} onChange={(e) => setForm({ ...form, name: e.currentTarget.value })} />
             <TextInput
               label='API URL'
-              description='Primary: the tailnet (http://100.x.y.z:8444) or a LAN with self-signed TLS (https://10.0.0.5:8446)'
+              description='The tailnet (http://100.x.y.z:8444) or a LAN with self-signed TLS (https://10.0.0.5:8446)'
               value={form.api_url}
               onChange={(e) => setForm({ ...form, api_url: e.currentTarget.value })}
             />
@@ -904,34 +878,6 @@ function Gateways() {
             />
           </Group>
           <LanCertificate form={form} setForm={setForm} />
-          <Switch
-            label='Use the fallback when the primary cannot be reached'
-            description='Turning it off keeps the fallback URL and Access credentials, but the panel never uses them.'
-            checked={form.fallback_enabled}
-            onChange={(e) => setForm({ ...form, fallback_enabled: e.currentTarget.checked })}
-          />
-          <Group grow>
-            <TextInput
-              label='Fallback API URL'
-              description='Optional https:// URL, used only when the primary cannot be reached'
-              placeholder='none'
-              value={form.api_fallback_url}
-              onChange={(e) => setForm({ ...form, api_fallback_url: e.currentTarget.value })}
-            />
-            <TextInput
-              label='Access client ID'
-              description='Cloudflare Access service token, for a fallback behind a Cloudflare Tunnel'
-              placeholder='none'
-              value={form.access_client_id}
-              onChange={(e) => setForm({ ...form, access_client_id: e.currentTarget.value })}
-            />
-            <PasswordInput
-              label='Access client secret'
-              placeholder={editing === 'new' ? 'none' : 'unchanged'}
-              value={form.access_client_secret}
-              onChange={(e) => setForm({ ...form, access_client_secret: e.currentTarget.value })}
-            />
-          </Group>
           <Group grow>
             <TextInput
               label='Upstream address'
@@ -1443,29 +1389,6 @@ function Settings() {
         />
       </Section>
       <LanClient />
-      <Section title='Fallback channels'>
-        <Text size='sm'>
-          Kinds of fallback the panel may use when a gateway's primary channel is down. A kind that is off is never used and
-          cannot be configured on a gateway; stored fallbacks of that kind are kept and work again when it is turned back
-          on. A fallback with a Cloudflare Access service token counts as a Cloudflare Tunnel.
-        </Text>
-        <Switch
-          label='Cloudflare Tunnel fallbacks'
-          description='Cloudflare decrypts this traffic, including the API token.'
-          checked={general.fallbacks?.cloudflare_tunnel ?? true}
-          onChange={(e) =>
-            setGeneral({ ...general, fallbacks: { ...general.fallbacks, cloudflare_tunnel: e.currentTarget.checked } })
-          }
-        />
-        <Switch
-          label='Public HTTPS fallbacks'
-          description='Needs an open port on the gateway, restricted to the panel by IP.'
-          checked={general.fallbacks?.public_https ?? true}
-          onChange={(e) =>
-            setGeneral({ ...general, fallbacks: { ...general.fallbacks, public_https: e.currentTarget.checked } })
-          }
-        />
-      </Section>
       <Section title='Hostnames and sync'>
         <NumberInput
           label='Minutes a new server waits for an admin before a hostname is generated'

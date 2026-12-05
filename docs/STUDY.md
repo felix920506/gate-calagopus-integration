@@ -21,10 +21,10 @@
 | D12 | **Each gateway accepts either only direct connections or only PROXY-protocol connections**, never both. Its *inbound mode* is `direct` or `proxy`. |
 | D13 | Imported hostnames that use **A/AAAA records are converted to a CNAME** to their edge target. |
 | D14 | **Gateways may only forward to `proxy`-mode gateways.** A link into a `direct` gateway is rejected, because every player would then appear to come from the upstream gateway's IP. So `direct` gateways are ingress-only and `proxy` gateways are inner-only, and every gateway-to-gateway hop carries the client IP in a PROXY header. |
-| D15 | **Control channels:** the panel reaches each gateway's API over a **tailnet** (Tailscale or Headscale) by default, with an optional **HTTPS fallback** (a Cloudflare Tunnel behind Access, or a public port). The fallback is used only when the primary cannot be reached. Gate's API always sits behind Caddy on the gateway, which checks a bearer token on every channel. See §19. |
+| D15 | **Control channels:** the panel reaches each gateway's API over a **tailnet** (Tailscale or Headscale), or a LAN (D17). Gate's API always sits behind Caddy on the gateway, which checks a bearer token on every channel. See §19. *The HTTPS fallback (a Cloudflare Tunnel behind Access, or a public port) was built and later removed to narrow the scope (§24).* |
 | D16 | **Only Minecraft Java servers get hostnames.** Each egg is classified automatically from what the panel stores about it, and admins can override the result per egg and per server. Excluded servers are not queued, never get a generated hostname, and cannot be assigned one. Hostnames they already have are flagged; they keep routing while the exclusion comes from detection alone, and stop routing (records kept) once an admin excludes the server or its egg (§23). See §20. |
 | D17 | **LAN control channel:** when the panel and a gateway share a private network, the primary channel may be HTTPS on the LAN with **self-signed certificates and no CA**. The panel pins the gateway's certificate(s), and the gateway's Caddy accepts only the panel's client certificate(s) (mutual TLS). Each trust list holds several certificates, so either side rotates without an outage. See §21. |
-| D18 | **Fallbacks can be switched off** panel-wide per kind (Cloudflare Tunnel, public HTTPS) and per gateway, keeping their configuration. On the gateway, every optional entry point (LAN, tunnel, public HTTPS) is a file in `enabled/`, so a gateway without a fallback exposes only its primary. See §22. |
+| D18 | *Superseded (§24): fallbacks could be switched off panel-wide per kind and per gateway; the fallbacks themselves are gone.* On the gateway, the optional LAN entry point is a file in `enabled/`. |
 | D19 | **No catch-all by default.** A `host: "*"` route with a MOTD answers any address, telling every scanner there is a Minecraft server. Without one, Gate closes the connection for an unknown host without answering. The panel keeps only a catch-all the operator imported; a gateway with nothing to route gets the placeholder `unrouted.invalid` (Gate refuses an empty list). See §5.3. |
 
 ## 1. Scope
@@ -446,7 +446,7 @@ api: { enabled: true, bind: 127.0.0.1:8080 }
 ```
 
 Each gateway also needs:
-- Caddy in front of the API with a bearer token on every channel (D15, §19): `:8444` for the tailnet, `127.0.0.1:8445` for cloudflared, and optionally `:8443` with TLS for a public fallback. The token is stored per gateway.
+- Caddy in front of the API with a bearer token on every channel (D15, §19): `:8444` for the tailnet, and `:8446` with mutual TLS for a LAN (D17). The token is stored per gateway.
 - A firewall on its Minecraft port. A `proxy`-mode gateway should accept connections **only** from its upstreams' egress IPs; players can't use it directly anyway (D12).
 - Gate running with auto-reload on, which `persist` requires.
 
@@ -468,7 +468,7 @@ Each gateway also needs:
 | Panel down | Every gateway serves its persisted routes, and DNS stays as it is. |
 | Inner gateway down | Ingress routes with several next hops fail over (`sequential`). With a single hop, players get the ingress fallback "offline" MOTD. |
 | Ingress gateway down | DNS round-robin across the target's A records still includes it. Health-based DNS is the operator's concern (D8). |
-| Gateway API unreachable on the tailnet | The fallback, if configured, carries the pass (D15). |
+| Gateway API unreachable | It keeps its last routes; the next pass applies again once it answers. |
 | Gateway API unreachable on every channel | That gateway keeps its last routes. New hostnames that need it stay *pending sync* with no DNS record. Other hostnames are unaffected. |
 | Gateway restarted | Routes reload from its persisted file. A version mismatch makes the panel re-apply. |
 | Operator edits a managed gateway's config by hand | Route edits are overwritten. Restart-required edits surface as errors, and `detected` is refreshed so changed trust settings get re-validated. |
@@ -831,3 +831,10 @@ Two outside reviews (GPT 6.1 Sol, then DeepSeek V4.1 Flash, both static and give
 - `lab/wings-check.sh` (30 checks): a real Calagopus Wings 1.2.11 node on the host's Docker, created through the panel's admin API. The panel creates, installs (Mojang's server jar), starts, stops and deletes servers on it. A vanilla 1.21.4 server is routed through gw-in-1/gw-in-2 → FRA inner gateways and answers a status ping with its own MOTD; a Java bot in a "Generic" nest is created on the same node and stays excluded; an admin exclusion removes and restores the route; deleting the server removes its container, hostname, route and record.
 - `lab/lan-check.sh` (25 checks): the gateway kit from `deploy/gate` unchanged (compose, Caddyfile, `lan-https.caddy`, `lan-tls.sh`, `nftables.conf`), on a Docker LAN with the panel, following INSTALL.md. Covers trust both ways, the fetched certificate matching the file, probing and applying over mutual TLS, a player routed through it, the kit's firewall stopping other LAN hosts, a missing or self-made client certificate refused at the handshake, Gate's API and the tailnet port unreachable from the LAN, Caddy and panel restarts, and the client key stored encrypted.
 - Headscale was not tried: it replaces only the coordination server, and the gateways and the panel host run the same Tailscale client.
+
+## 24. Scope narrowed (2026-12-05)
+
+To keep the trial build small, three parts were removed:
+- **The HTTPS fallbacks** (D15's fallback, D18): the Cloudflare Tunnel and public HTTPS entry points, the Access service token, the fallback switches and their columns (dropped by the `…_drop_fallbacks` migration). A gateway is reached over the tailnet or a LAN only; while that path is down it keeps its last routes.
+- **`gatectl`**, the prototype command-line controller (§13), with its lab scenario and import demo. The extension covers everything it did.
+- **The Tailcat templates** (§18). The findings above stay as the record of what was tested.

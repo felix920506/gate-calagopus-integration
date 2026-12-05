@@ -95,7 +95,7 @@ pub async fn probe(topo: &mut Topology, clients: &BTreeMap<String, GateClient>, 
                     Ok::<(Status, ConfigSnapshot), GateError>((st, snap))
                 }
                 .await;
-                (name, r.map_err(|e| client.describe(&e)))
+                (name, r.map_err(|e| e.to_string()))
             });
         }
     }
@@ -385,7 +385,7 @@ pub async fn apply_gateways(
             }
             Err(e) => {
                 out.error = true;
-                out.action = format!("error: {}", client.describe(&e));
+                out.action = format!("error: {e}");
                 applied.insert(name.clone(), serving(&lv.routes, &wanted));
             }
         }

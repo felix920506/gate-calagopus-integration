@@ -19,10 +19,7 @@ Every path ends the same way. Gateways join in **observe** mode, so the panel on
 - **DNS:** a Cloudflare zone and a custom API token with `Zone → DNS → Edit` and `Zone → Zone → Read` on that zone.
 - **Control channel:** one of these, so the panel can reach each gateway's API:
   - a tailnet (Tailscale or Headscale) joining the panel host and the gateways; or
-  - a private network that the panel and the gateways share (LAN, mutual TLS); or
-  - a public HTTPS port on the gateway, with an IP allowlist.
-
-  A Cloudflare Tunnel or a public HTTPS port can also serve as an optional fallback.
+  - a private network that the panel and the gateways share (LAN, mutual TLS).
 - **Build machine:** Python 3.11+. The panel does the compiling.
 
 ## Get the archive (all paths)
@@ -52,7 +49,7 @@ sed -i "s/^GATE_API_TOKEN=.*/GATE_API_TOKEN=$(openssl rand -hex 32)/" .env
 
 Keep a copy of the token: you enter it in the panel.
 
-Then choose the primary channel. Do **one** of the following:
+Then choose the channel. Do **one** of the following:
 
 - **Tailnet:**
   1. Merge [`deploy/tailscale/policy.hujson`](deploy/tailscale/policy.hujson) into your tailnet policy.
@@ -66,27 +63,15 @@ Then choose the primary channel. Do **one** of the following:
   3. Run `./lan-tls.sh trust-panel panel-client.pem`.
   4. Set `LAN_PANEL_IPS` in `.env`, then run `cp lan-https.caddy enabled/`.
   5. The panel's API URL is `https://<LAN address>:8446`.
-- **Public HTTPS only:**
-  1. Run `cp public-https.caddy enabled/`.
-  2. Set `API_HOSTNAME` and `PANEL_IPS` in `.env`.
-  3. The panel's API URL is `https://<API_HOSTNAME>:8443`.
-
-Optionally, add a fallback:
-
-- **Cloudflare Tunnel:**
-  1. Run `deploy/cloudflare/gate-api-tunnel.sh create <gateway> api-<gateway>.<zone>` with a setup token.
-  2. Append the `gateway.env` it writes to `.env`, and keep `panel.env` for step A4.
-  3. Run `cp cloudflare-tunnel.caddy enabled/`.
-- **Public HTTPS:** as in the public HTTPS option above, but enter its URL as the *fallback* URL in the panel.
 
 ### A2. Firewall and start the gateway
 
-1. Adapt [`nftables.conf`](deploy/gate/nftables.conf): uncomment the lines for the channels you chose, and for an inner gateway, restrict 25565 to `@upstreams`.
+1. Adapt [`nftables.conf`](deploy/gate/nftables.conf): uncomment the LAN line if you chose the LAN, and for an inner gateway, restrict 25565 to `@upstreams`.
 2. Run `nft -f nftables.conf`.
 3. Start the gateway:
 
    ```sh
-   docker compose up -d                     # add --profile tunnel for the Cloudflare Tunnel fallback
+   docker compose up -d
    docker compose logs gate | grep -E 'lite mode|auto config reload'
    ```
 
@@ -102,13 +87,11 @@ Go to Admin → Extensions → Gate Routing → Configure.
 
 1. **Settings:**
    - Enter the Cloudflare token, grace period, removal limit and reserved names.
-   - Under **Fallback channels**, switch off any fallback kind you will never use.
 2. **Server types:**
    - Check that the eggs that aren't Minecraft Java are excluded: Bedrock, other games and bots.
    - Override any egg that is classified wrongly.
 3. **Gateways:** add each one with:
    - its API URL and token;
-   - its fallback, if any. For a tunnel, the Access client ID and secret come from `panel.env`;
    - its upstream address, egress IPs, and the nodes or locations it reaches.
 
    For a LAN gateway, click **Fetch from gateway** and accept only if the fingerprint matches what `lan-tls.sh init` printed.
@@ -155,7 +138,7 @@ For each existing Gate instance:
 
 ### B2. Put the API front in place, without touching Gate
 
-Gate itself keeps running throughout this step. If Gate already runs from a compose file, add the `caddy` service (and `cloudflared`, for a tunnel) from [`deploy/gate/compose.yml`](deploy/gate/compose.yml) next to it. Otherwise run the template's compose file with Caddy alone:
+Gate itself keeps running throughout this step. If Gate already runs from a compose file, add the `caddy` service from [`deploy/gate/compose.yml`](deploy/gate/compose.yml) next to it. Otherwise run the template's compose file with Caddy alone:
 
 ```sh
 sudo mkdir -p /opt/gate-api && sudo cp -r deploy/gate/. /opt/gate-api/ && cd /opt/gate-api
@@ -163,7 +146,7 @@ cp env.example .env && chmod 600 .env       # set GATE_API_TOKEN (openssl rand -
 docker compose up -d caddy                  # Caddy only; your existing Gate keeps running
 ```
 
-A sample compose file with Caddy added next to an existing Gate is in [Sample files](#existing-gate-adding-the-api-front-next-to-it). Caddy uses host networking and proxies to `127.0.0.1:8080`, which is wherever your Gate's API listens. Then choose the channel and fallback as in [A1](#a1-set-up-each-gateway-host).
+A sample compose file with Caddy added next to an existing Gate is in [Sample files](#existing-gate-adding-the-api-front-next-to-it). Caddy uses host networking and proxies to `127.0.0.1:8080`, which is wherever your Gate's API listens. Then choose the channel as in [A1](#a1-set-up-each-gateway-host).
 
 **Firewall:** merge the API lines from [`nftables.conf`](deploy/gate/nftables.conf) into your existing rules, rather than loading the example as it is. Its input chain drops everything it doesn't list. In nftables, a drop in any table wins, so loading it next to your current rules would also block whatever else the host serves.
 
@@ -212,69 +195,54 @@ To step back at any point, set the gateway to **Observe**. Its routes stay as th
 ### Panel
 
 1. **Back up the database.**
-2. Build and upload the new archive under **Admin → Extensions**. The new migrations run on restart:
-   - `…_channels`: the fallback URL and the Access credentials;
+2. **Move off the HTTPS fallbacks first.** Builds up to 0.1.2 could reach a gateway through a Cloudflare Tunnel or a public HTTPS port, as a fallback or as its only channel. This build reaches gateways over the tailnet or a LAN only, and its `…_drop_fallbacks` migration deletes the fallback URLs and Access credentials. Before upgrading, switch every gateway whose API URL is a public HTTPS address to the tailnet or a LAN ([A1](#a1-set-up-each-gateway-host)), and check it with **Probe**.
+3. Build and upload the new archive under **Admin → Extensions**. The new migrations run on restart:
    - `…_kinds`: the server-type overrides;
    - `…_lan`: the LAN certificates;
-   - `…_fallback_switch`: the per-gateway fallback switch;
-   - `…_known_routes`: the route each gateway last carried for each hostname, used while that gateway is unreachable.
+   - `…_known_routes`: the route each gateway last carried for each hostname, used while that gateway is unreachable;
+   - `…_drop_fallbacks`: removes the fallback columns.
 
-   They only add tables and columns, with defaults that keep today's behaviour.
-3. After the restart:
+   Apart from the fallbacks, they only add tables and columns, with defaults that keep today's behaviour.
+4. After the restart:
    - **Server types:** check the classification. Servers on excluded eggs leave the pending queue.
      - Hostnames on a server that is excluded only by detection keep routing, and are flagged.
      - Hostnames on a server that an admin excluded (on the egg or the server) stop routing; their DNS records are kept. Earlier builds kept routing them, so check the flagged hostnames before upgrading.
      - Egg names alone (Paper, Forge, Velocity, …) now count only in a Minecraft nest or with "minecraft" in the egg name, so an app such as Paperless-ngx is no longer routed.
-   - **Fallbacks:** both kinds stay allowed, and every existing fallback stays on, until you change it.
 
 ### Gateways
 
-The gateway kit changed shape. The base `Caddyfile` now serves only the tailnet port `:8444`; every other entry point is a file in `enabled/`. When you update a gateway:
+The base `Caddyfile` serves only the tailnet port `:8444`; the LAN entry point is a file in `enabled/`. When you update a gateway:
 
 1. **Copy the new files** next to your `.env` and `gate/`, keeping both:
 
    ```sh
-   cp deploy/gate/{Caddyfile,compose.yml,*.caddy,lan-tls.sh} /opt/gate/
+   cp deploy/gate/{Caddyfile,compose.yml,lan-https.caddy,lan-tls.sh} /opt/gate/
    mkdir -p /opt/gate/enabled /opt/gate/lan
    ```
 
-   The new `compose.yml` mounts `./enabled` and `./lan` into Caddy. If you keep your own compose file, add both mounts:
+   The `compose.yml` mounts `./enabled` and `./lan` into Caddy. If you keep your own compose file, add both mounts:
 
    ```yaml
    - ./enabled:/etc/caddy/enabled:ro
    - ./lan:/etc/caddy/lan:ro
    ```
 
-2. **Re-enable the entry points this gateway used before**, or they stop listening:
-
-   | The gateway was deployed from | Using | Run |
-   |---|---|---|
-   | The first published kit (`{$API_HOSTNAME}:8443` in the Caddyfile) | Public HTTPS as its only channel | `cp public-https.caddy enabled/`. `.env` already has `API_HOSTNAME` and `PANEL_IPS`. |
-   | The tailnet kit (D15) | A Cloudflare Tunnel fallback | `cp cloudflare-tunnel.caddy enabled/` |
-   | The tailnet kit (D15) | A public HTTPS fallback | Nothing: `enabled/public-https.caddy` is already there |
-
+2. **Remove the HTTPS fallback entry points**, once the panel reaches the gateway over the tailnet or the LAN: delete `enabled/public-https.caddy` and `enabled/cloudflare-tunnel.caddy` if present, and close ports 80 and 8443 in the firewall. The `--remove-orphans` in the next step stops cloudflared if it ran; delete the tunnel and its Access app in the Cloudflare dashboard.
 3. **Restart Caddy and check it:**
 
    ```sh
-   cd /opt/gate && docker compose up -d caddy && docker compose restart caddy
-   ss -ltnp | grep -E ':(8443|8444|8445|8446)\b'    # each channel you use is listening
+   cd /opt/gate && docker compose up -d --remove-orphans caddy && docker compose restart caddy
+   ss -ltnp | grep -E ':(8444|8446)\b'    # the channel you use is listening
    ```
 
    Then **Gateways → Probe** in the panel, which should report no error.
-4. **Optionally, move a gateway that was on public HTTPS** to the tailnet or a LAN:
-   1. Set up the new channel as in [A1](#a1-set-up-each-gateway-host).
-   2. In the panel, set the new API URL as primary and re-enter the token.
-   3. Keep the public URL as the fallback, or remove `enabled/public-https.caddy` and close 8443.
 
 Gate itself isn't touched, so players aren't affected by any of these steps: only Caddy restarts.
 
 ### Turning features off after upgrading
 
-- **Fallbacks:**
-  - for every gateway, use **Settings → Fallback channels**;
-  - for one gateway, use **Use the fallback** in its form;
-  - on a gateway host, remove the file from `enabled/` and restart Caddy.
 - **Hostname routing for a kind of server:** set its egg, or a single server, to **Exclude** in Server types.
+- **The LAN channel on a gateway host:** remove `enabled/lan-https.caddy` and restart Caddy.
 
 ---
 
@@ -289,7 +257,7 @@ The example has two gateways:
 | `gw-eu` | ingress: players connect here (`eu.play.example.com` → `198.51.100.10`) | a VPS | `gw-home` |
 | `gw-home` | inner: only `gw-eu` connects, with PROXY protocol | next to the Wings node, at home | the node at `192.168.1.20` |
 
-The panel reaches both over the tailnet; `gw-eu` also has a Cloudflare Tunnel fallback.
+The panel reaches both over the tailnet.
 
 ### Panel: `compose.yml`
 
@@ -373,41 +341,36 @@ Each gateway host has the kit from [`deploy/gate/`](deploy/gate/) in `/opt/gate`
 ├── .env                     yours (chmod 600)
 ├── gate/
 │   └── config.yml           from ingress.yml or inner.yml; Gate rewrites it once managed
-├── enabled/                 the optional entry points this gateway uses
-│   └── cloudflare-tunnel.caddy
+├── enabled/                 empty, or lan-https.caddy for the LAN channel
 ├── lan/                     LAN channel only (lan-tls.sh writes it)
-├── lan-https.caddy, cloudflare-tunnel.caddy, public-https.caddy, lan-tls.sh, nftables.conf
+├── lan-https.caddy, lan-tls.sh, nftables.conf
 └── ...
 ```
 
 ### Gateway: `.env`
 
-`gw-eu`, tailnet with a Cloudflare Tunnel fallback:
+`gw-eu`:
 
 ```sh
 # openssl rand -hex 32; the same value goes in the panel's API token field
 GATE_API_TOKEN=3f1c...64 hex characters...9a0b
-# from gate-api-tunnel.sh create gw-eu api-gw-eu.example.com (gw-eu.tunnel/gateway.env)
-CF_TUNNEL_TOKEN=eyJh...
 ```
 
-`gw-home`, tailnet only:
+`gw-home`:
 
 ```sh
 GATE_API_TOKEN=8d2e...a different 64 hex characters...41c7
 ```
 
-Other channels add their own lines, as in [`env.example`](deploy/gate/env.example):
+The LAN channel adds one line, as in [`env.example`](deploy/gate/env.example):
 
 ```sh
 LAN_PANEL_IPS=192.168.1.5/32                # LAN channel: the panel's LAN address
-API_HOSTNAME=gw-eu.api.example.com          # public HTTPS: this gateway's API name
-PANEL_IPS=203.0.113.10/32                   # public HTTPS: the panel's public address
 ```
 
 ### Gateway: `compose.yml`
 
-The kit's file, used unchanged on every gateway. Start it with `docker compose up -d`, or `docker compose --profile tunnel up -d` on a gateway with a Cloudflare Tunnel.
+The kit's file, used unchanged on every gateway. Start it with `docker compose up -d`.
 
 ```yaml
 services:
@@ -429,15 +392,6 @@ services:
       - ./lan:/etc/caddy/lan:ro
       - caddy-data:/data
       - caddy-config:/config
-    restart: unless-stopped
-
-  cloudflared:                                      # only with --profile tunnel
-    profiles: [tunnel]
-    image: cloudflare/cloudflared:latest
-    network_mode: host
-    command: ["tunnel", "--no-autoupdate", "run"]
-    environment:
-      TUNNEL_TOKEN: ${CF_TUNNEL_TOKEN:-}
     restart: unless-stopped
 
 volumes:
@@ -616,7 +570,7 @@ services:
   caddy:                                            # added
     image: caddy:latest
     network_mode: host                              # needs to reach Gate's API on 127.0.0.1:8080
-    env_file: .env                                  # GATE_API_TOKEN, and the channel settings
+    env_file: .env                                  # GATE_API_TOKEN, and LAN_PANEL_IPS for the LAN
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro         # copied from deploy/gate
       - ./enabled:/etc/caddy/enabled:ro

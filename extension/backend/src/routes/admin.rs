@@ -186,7 +186,6 @@ async fn put_settings(
 
 async fn list_gateways(state: GetState, permissions: GetPermissionManager) -> ApiResponseResult {
     permissions.has_admin_permission(READ)?;
-    let policy = settings::load(&state).await?.1.fallbacks;
     // routes the panel keeps verbatim (imported), which only the panel can remove
     let mut statics: BTreeMap<Uuid, Vec<serde_json::Value>> = BTreeMap::new();
     let rows: Vec<(Uuid, i32, serde_json::Value, String)> =
@@ -206,10 +205,7 @@ async fn list_gateways(state: GetState, permissions: GetPermissionManager) -> Ap
         .await?
         .into_iter()
         .map(|g| {
-            let off = policy.off_reason(&g);
             let mut v = serde_json::to_value(&g).unwrap_or_default();
-            v["fallback_active"] = json!(g.fallback_kind.is_some() && off.is_none());
-            v["fallback_off_reason"] = json!(off);
             v["static_routes"] = json!(statics.get(&g.uuid).cloned().unwrap_or_default());
             v["catch_all"] = json!(catch_alls.get(&g.uuid));
             v
@@ -218,44 +214,15 @@ async fn list_gateways(state: GetState, permissions: GetPermissionManager) -> Ap
     ApiResponse::new_serialized(out).ok()
 }
 
-/// Refuses saving a fallback whose kind is switched off in Settings (D18),
-/// when the payload sets or changes the fallback. Runs inside the write
-/// transaction, on the row as it will be stored.
-async fn check_fallback_policy(state: &State, tx: &mut sqlx::PgConnection, id: Uuid, p: &GatewayPayload) -> Result<(), ApiResponse> {
-    if p.api_fallback_url.is_none() && p.access_client_id.is_none() && p.fallback_enabled != Some(true) {
-        return Ok(());
-    }
-    let (url, access_id, enabled): (Option<String>, Option<String>, bool) =
-        sqlx::query_as("SELECT api_fallback_url, access_client_id, fallback_enabled FROM gate_gateways WHERE uuid = $1")
-            .bind(id)
-            .fetch_one(&mut *tx)
-            .await?;
-    let policy = settings::load(state).await?.1.fallbacks;
-    match db::fallback_kind(url.as_deref(), access_id.as_deref()) {
-        Some(kind) if enabled && !policy.allows(kind) => Err(bad(format!(
-            "{} fallbacks are turned off in Settings; turn them on there, or turn this gateway's fallback off",
-            db::kind_label(kind)
-        ))),
-        _ => Ok(()),
-    }
-}
-
 #[derive(Deserialize)]
 struct GatewayPayload {
     name: Option<String>,
     api_url: Option<String>,
     /// `None` keeps the stored token, `""` clears it.
     api_token: Option<String>,
-    /// HTTPS fallback (D15). `None` keeps it, `""` clears it.
-    api_fallback_url: Option<String>,
-    /// Cloudflare Access service token for the fallback. `None` keeps, `""` clears.
-    access_client_id: Option<String>,
-    access_client_secret: Option<String>,
-    /// LAN TLS (D17): PEM certificate(s) to accept from the primary URL.
-    /// `None` keeps them, `""` clears them (back to tailnet/public trust).
+    /// LAN TLS (D17): PEM certificate(s) to accept from the API URL.
+    /// `None` keeps them, `""` clears them (back to tailnet trust).
     lan_certs: Option<String>,
-    /// Use the fallback (D18). `None` keeps the current switch.
-    fallback_enabled: Option<bool>,
     upstream_address: Option<String>,
     egress_ips: Option<Vec<String>>,
     reach_mode: Option<String>,
@@ -272,20 +239,11 @@ fn check_gateway_fields(p: &GatewayPayload) -> Result<(), ApiResponse> {
     if let Some(u) = &p.api_url {
         gate_client::check_api_url(u).map_err(|e| bad(format!("api_url: {e}")))?;
     }
-    if let Some(u) = p.api_fallback_url.as_deref().filter(|u| !u.is_empty()) {
-        gate_client::check_api_url(u).map_err(|e| bad(format!("api_fallback_url: {e}")))?;
-        if p.api_url.as_deref().is_some_and(|a| a.trim_end_matches('/') == u.trim_end_matches('/')) {
-            return Err(bad("api_fallback_url must differ from api_url"));
-        }
-    }
     if let Some(c) = p.lan_certs.as_deref().filter(|c| !c.trim().is_empty()) {
         if c.len() > 64 * 1024 {
             return Err(bad("lan_certs: at most 64 KiB"));
         }
         gate_client::tls::parse_pem_bundle(c).map_err(|e| bad(format!("lan_certs: {e}")))?;
-    }
-    if p.access_client_id.as_deref().is_some_and(|i| i.len() > 255) {
-        return Err(bad("access_client_id: at most 255 characters"));
     }
     if let Some(a) = &p.upstream_address {
         let ok = a.rsplit_once(':').map(|(h, port)| !h.is_empty() && port.parse::<u16>().is_ok()).unwrap_or(false);
@@ -414,25 +372,22 @@ async fn probe_and_store(state: &State, id: Uuid) -> Result<serde_json::Value, a
         Ok::<_, gate_client::GateError>((st, snap))
     }
     .await;
-    let channel = reconciler::channel_of(&client);
-    let primary_error = client.primary_error();
     match result {
         Ok((st, snap)) => {
             let parsed = gate_routing_core::gateconfig::parse_gate_config(&snap.payload, Some(st.version.clone()))?;
-            sqlx::query("UPDATE gate_gateways SET detected = $2, last_error = NULL, api_channel = $3 WHERE uuid = $1")
+            sqlx::query("UPDATE gate_gateways SET detected = $2, last_error = NULL WHERE uuid = $1")
                 .bind(id)
                 .bind(serde_json::to_value(&parsed.detected)?)
-                .bind(channel)
                 .execute(db)
                 .await?;
             Ok(json!({
-                "ok": true, "channel": channel, "primary_error": primary_error,
+                "ok": true,
                 "gate_version": st.version, "mode": st.mode, "detected": parsed.detected, "routes": parsed.routes
             }))
         }
         Err(e) => {
-            let msg = client.describe(&e);
-            sqlx::query("UPDATE gate_gateways SET last_error = $2, api_channel = NULL WHERE uuid = $1")
+            let msg = e.to_string();
+            sqlx::query("UPDATE gate_gateways SET last_error = $2 WHERE uuid = $1")
                 .bind(id)
                 .bind(&msg)
                 .execute(db)
@@ -454,16 +409,14 @@ async fn create_gateway(
         return Err(bad("name, api_url and upstream_address are required"));
     };
     let token = encrypt_token(&state, &p.api_token).await?.flatten();
-    let access_secret = encrypt_token(&state, &p.access_client_secret).await?.flatten();
     let lan_certs = lan_bundle(&p.lan_certs)?.flatten();
     if lan_certs.is_some() && !api_url.starts_with("https://") {
         return Err(bad("a gateway certificate (LAN TLS) needs an https:// API URL"));
     }
     let mut tx = state.database.write().begin().await?;
     let (id,): (Uuid,) = sqlx::query_as(
-        "INSERT INTO gate_gateways (name, api_url, api_token, upstream_address, egress_ips, reach_mode, \
-         api_fallback_url, access_client_id, access_client_secret, lan_certs, fallback_enabled) \
-         VALUES ($1, $2, $3, $4, $5, $6, NULLIF($7, ''), NULLIF($8, ''), $9, $10, $11) RETURNING uuid",
+        "INSERT INTO gate_gateways (name, api_url, api_token, upstream_address, egress_ips, reach_mode, lan_certs) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING uuid",
     )
     .bind(name)
     .bind(api_url)
@@ -471,19 +424,14 @@ async fn create_gateway(
     .bind(upstream)
     .bind(p.egress_ips.clone().unwrap_or_default())
     .bind(p.reach_mode.clone().unwrap_or_else(|| "none".into()))
-    .bind(p.api_fallback_url.as_deref().map(str::trim))
-    .bind(p.access_client_id.as_deref().map(str::trim))
-    .bind(access_secret)
     .bind(&lan_certs)
-    .bind(p.fallback_enabled.unwrap_or(true))
     .fetch_one(&mut *tx)
     .await
     .map_err(map_unique)?;
-    check_fallback_policy(&state, &mut tx, id, &p).await?;
     write_reach(&mut tx, id, &p).await?;
     tx.commit().await?;
     activity
-        .log("gate-routing:gateway.create", json!({ "uuid": id, "name": name, "api_url": api_url, "api_fallback_url": p.api_fallback_url }))
+        .log("gate-routing:gateway.create", json!({ "uuid": id, "name": name, "api_url": api_url }))
         .await;
     let probe = probe_and_store(&state, id).await?;
     ApiResponse::new_serialized(json!({ "uuid": id, "probe": probe })).ok()
@@ -498,27 +446,17 @@ async fn update_gateway(
 ) -> ApiResponseResult {
     permissions.has_admin_permission(INFRA)?;
     check_gateway_fields(&p)?;
-    let current: Option<(String, bool, Option<String>, bool, Option<String>)> = sqlx::query_as(
-        "SELECT api_url, COALESCE(api_token, '') <> '', api_fallback_url, COALESCE(access_client_secret, '') <> '', lan_certs \
-         FROM gate_gateways WHERE uuid = $1",
+    let current: Option<(String, bool, Option<String>)> = sqlx::query_as(
+        "SELECT api_url, COALESCE(api_token, '') <> '', lan_certs FROM gate_gateways WHERE uuid = $1",
     )
     .bind(id)
     .fetch_optional(state.database.read())
     .await?;
-    let Some((current_url, has_token, current_fallback, has_access_secret, current_lan)) = current else {
+    let Some((current_url, has_token, current_lan)) = current else {
         return Err(bad("gateway not found").with_status(axum::http::StatusCode::NOT_FOUND));
     };
     let norm = |u: &str| u.trim().trim_end_matches('/').to_string();
     let url_changed = p.api_url.as_deref().is_some_and(|u| norm(u) != norm(&current_url));
-    let fallback_changed = p
-        .api_fallback_url
-        .as_deref()
-        .is_some_and(|u| !u.trim().is_empty() && norm(u) != norm(current_fallback.as_deref().unwrap_or("")));
-    if let Some(u) = p.api_fallback_url.as_deref().filter(|u| !u.is_empty()) {
-        if p.api_url.is_none() && norm(u) == norm(&current_url) {
-            return Err(bad("api_fallback_url must differ from api_url"));
-        }
-    }
     let lan_certs = lan_bundle(&p.lan_certs)?;
     let effective_lan = lan_certs.clone().unwrap_or(current_lan.clone());
     if effective_lan.is_some() && !p.api_url.as_deref().unwrap_or(&current_url).starts_with("https://") {
@@ -532,28 +470,19 @@ async fn update_gateway(
         gate_client::tls::fingerprints(c).unwrap_or_default().iter().any(|f| !old_fps.contains(f))
     });
     // never send a stored secret to a URL it was not entered for (F22)
-    if has_token && p.api_token.is_none() && (url_changed || fallback_changed) {
-        return Err(bad("re-enter the API token (or clear it) when changing an API URL"));
+    if has_token && p.api_token.is_none() && url_changed {
+        return Err(bad("re-enter the API token (or clear it) when changing the API URL"));
     }
     if has_token && p.api_token.is_none() && new_cert {
         return Err(bad("re-enter the API token (or clear it) when trusting a new gateway certificate"));
     }
-    if has_access_secret && p.access_client_secret.is_none() && fallback_changed {
-        return Err(bad("re-enter the Access client secret (or clear it) when changing the fallback URL"));
-    }
     let token = encrypt_token(&state, &p.api_token).await?;
-    let access_secret = encrypt_token(&state, &p.access_client_secret).await?;
     let mut tx = state.database.write().begin().await?;
     let r = sqlx::query(
         "UPDATE gate_gateways SET name = COALESCE($2, name), api_url = COALESCE($3, api_url), \
          api_token = CASE WHEN $4 THEN $5 ELSE api_token END, upstream_address = COALESCE($6, upstream_address), \
          egress_ips = COALESCE($7, egress_ips), reach_mode = COALESCE($8, reach_mode), \
-         api_fallback_url = CASE WHEN $9::text IS NULL THEN api_fallback_url ELSE NULLIF($9, '') END, \
-         access_client_id = CASE WHEN $10::text IS NULL THEN access_client_id ELSE NULLIF($10, '') END, \
-         access_client_secret = CASE WHEN $11 THEN $12 ELSE access_client_secret END, \
-         api_channel = CASE WHEN $3::text IS NULL AND $9::text IS NULL THEN api_channel END, \
-         lan_certs = CASE WHEN $13 THEN $14 ELSE lan_certs END, \
-         fallback_enabled = COALESCE($15, fallback_enabled) \
+         lan_certs = CASE WHEN $9 THEN $10 ELSE lan_certs END \
          WHERE uuid = $1",
     )
     .bind(id)
@@ -564,20 +493,14 @@ async fn update_gateway(
     .bind(&p.upstream_address)
     .bind(&p.egress_ips)
     .bind(&p.reach_mode)
-    .bind(p.api_fallback_url.as_deref().map(str::trim))
-    .bind(p.access_client_id.as_deref().map(str::trim))
-    .bind(access_secret.is_some())
-    .bind(access_secret.clone().flatten())
     .bind(lan_certs.is_some())
     .bind(lan_certs.clone().flatten())
-    .bind(p.fallback_enabled)
     .execute(&mut *tx)
     .await
     .map_err(map_unique)?;
     if r.rows_affected() == 0 {
         return Err(bad("gateway not found").with_status(axum::http::StatusCode::NOT_FOUND));
     }
-    check_fallback_policy(&state, &mut tx, id, &p).await?;
     write_reach(&mut tx, id, &p).await?;
     tx.commit().await?;
     activity
@@ -585,8 +508,6 @@ async fn update_gateway(
             "gate-routing:gateway.update",
             json!({
                 "uuid": id, "token_changed": token.is_some(), "api_url": p.api_url,
-                "api_fallback_url": p.api_fallback_url, "access_secret_changed": access_secret.is_some(),
-                "fallback_enabled": p.fallback_enabled,
                 "lan_fingerprints": lan_certs.as_ref().map(|c| c.as_deref().and_then(|c| gate_client::tls::fingerprints(c).ok()))
             }),
         )

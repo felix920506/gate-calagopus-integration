@@ -13,14 +13,14 @@ Only Docker is needed: Rust builds run inside `rust:1-slim-bookworm` (`scripts/c
 |---|---|
 | `crates/core` (`gate-routing-core`) | Pure logic with no I/O. It covers:<br>• the model and Lite route type<br>• graph validation (DAG, D12/D14, trust coverage)<br>• path computation and route rendering<br>• Gate config parsing<br>• the Cloudflare DNS planner (create, update, delete, adopt, convert, conflict)<br>• the import classifier |
 | `crates/sync` (`gate-sync`) | One reconcile pass, run by the extension: probe, render, apply inner gateways first with ready-hop gating, then DNS for live hostnames. The caller persists what it learned about each gateway. |
-| `crates/gate-client` | ConnectRPC/JSON client for `GetStatus`, `GetConfig` and `ApplyConfig`, with a primary and an optional fallback endpoint (D15) and the API URL rules. |
+| `crates/gate-client` | ConnectRPC/JSON client for `GetStatus`, `GetConfig` and `ApplyConfig`, the API URL rules and LAN TLS (D17). |
 | `crates/cloudflare` | Cloudflare v4 DNS records client: list by comment/name, CRUD, batch. |
 | `crates/cf-mock` | In-memory fake of the Cloudflare endpoints used. It enforces CNAME exclusivity and all-or-nothing batches. |
 | `crates/mctools` | Two lab tools:<br>• `mc-echo`, a fake Minecraft backend that reports the hostname and client IP it sees and honours PROXY v1/v2<br>• `mcping`, a status/login client that can prepend a PROXY v2 header |
 | `extension/` | The Calagopus extension, in the archive layout: `Metadata.toml`, `backend/` (Rust), `frontend/` (React), `migrations/`. |
 | `scripts/package-extension.py` | Builds `dist/dev_felix920506_gaterouting.c7s.zip`, vendoring the four shared crates into `backend/vendor/`. |
 | `scripts/ext-dev-build.sh` | Dev loop: compiles the panel with the extension in a container made from the heavy image (about a minute per change). |
-| `deploy/` | Trial runbook, plus gateway host templates: Gate config for ingress and inner gateways, Caddy (token on the tailnet, tunnel and public doors), compose with an optional cloudflared, nftables, a tailnet policy fragment, and the Cloudflare Tunnel setup script. |
+| `deploy/` | Trial runbook, plus gateway host templates: Gate config for ingress and inner gateways, Caddy (token on the tailnet, mutual TLS on a LAN), compose, nftables and a tailnet policy fragment. |
 | `lab/` | Compose lab, Gate bootstrap configs, panel seed, and the `lab.sh`, `ext-e2e.sh` and other check scripts. |
 
 ## The extension
@@ -44,7 +44,7 @@ Upload the archive on a Calagopus `:heavy` deployment (Admin → Extensions), or
   - **Overview:** setup banner (import or start from scratch), counts, per-gateway status, *Sync now*, *Preview next pass*.
   - **Hostnames:** the pending queue (assign, or generate `<uuid_short>.<default zone>`), assigning a hostname with an optional edge target and pinned allocation, the per-server limit, the hostname list with routing and DNS state.
   - **Server types:** every egg with its detected kind (Minecraft Java or not, and why) and an override: Automatic, Route or Exclude (D16).
-  - **Gateways:** add or edit (tailnet or LAN primary with a pinned certificate, optional fallback), probe (inbound mode and trusted proxies read from Gate), live-vs-next-pass diff, observe/managed switch.
+  - **Gateways:** add or edit (tailnet, or LAN with a pinned certificate), probe (inbound mode and trusted proxies read from Gate), live-vs-next-pass diff, observe/managed switch.
   - **Topology:** links (refused if they break a graph rule, e.g. D14), edge targets, zones (the Cloudflare zone id is looked up if left empty), node addresses.
   - **Import:** scan the live gateways, review the classification, commit (blocked rows need an explicit override, F6).
   - **Settings:** the LAN client certificate (download, staged rotation), Cloudflare token (stored encrypted) and API base, grace period, sync interval, persist, reserved names, MOTDs.
@@ -62,7 +62,6 @@ Admin endpoints live under `/api/admin/gate-routing/` and serve the extension's 
 - `links`, `targets`, `zones`, `nodes`
 - `servers`, `servers/{id}/limit`, `servers/{id}/routing`, `eggs`, `eggs/{id}/routing`
 - `lan`, `lan/next`, `lan/promote`, `lan/fetch` (the panel's LAN client certificate, and fetching a gateway's, D17)
-- `settings` also carries `general.fallbacks` (which fallback kinds may be used, D18); gateways take `fallback_enabled`
 - `hostnames`, `hostnames/{id}`, `pending`, `pending/{server}/generate`
 - `setup/scratch`, `import/scan`, `import/commit`
 
@@ -124,4 +123,4 @@ See [`deploy/README.md`](deploy/README.md) for running a trial, and its "Known l
 - **Path inspector and graph view** (§7.5).
 - **Hostname rename:** remove and add instead.
 - **Node and allocation changes** are picked up by the interval pass.
-- **Externally tested:** a real Cloudflare zone (`lab/demo.sh` with `DEMO_CF_ZONE`), a real VPS gateway with TLS (STUDY F31), and the control channels on that VPS: Tailscale as the primary, a Cloudflare Tunnel behind Access as the fallback, failover and reboot (STUDY §19).
+- **Externally tested:** a real Cloudflare zone (`lab/demo.sh` with `DEMO_CF_ZONE`), a real VPS gateway with TLS (STUDY F31), and Tailscale as the control channel on that VPS, including an outage and a reboot (STUDY §19).
