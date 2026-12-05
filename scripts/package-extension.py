@@ -10,12 +10,16 @@ Cargo workspace.
     scripts/package-extension.py            -> dist/<identifier>.c7s.zip
     scripts/package-extension.py --dir DIR  -> also leave the unpacked tree in DIR
     scripts/package-extension.py --version v1.2
-                                            -> stamp this version into the archive
+                                            -> dist/<identifier>-1.2.0.c7s.zip,
+                                               with that version stamped in
 
 The repository holds no release version: a release's version comes from its
 tag (CI passes it with --version). "v1.2", "1.2" and "1.2.0" all become
 1.2.0, the semver the panel and Cargo expect; pre-release and build suffixes
-are kept ("v2.0.0-rc.1"). Without --version the archive is 0.0.0-dev.
+are kept ("v2.0.0-rc.1"). Without --version the archive is 0.0.0-dev and
+its name has no version, so local tools find it at a fixed path. The panel
+stores an uploaded archive under the extension's identifier, so the file name
+is free as long as it ends in .c7s.zip.
 """
 import argparse, re, shutil, sys, tomllib, zipfile
 from pathlib import Path
@@ -106,7 +110,7 @@ def main():
         (dst / "Cargo.toml").write_text(vendor_manifest(src, ws))
     stamp_version(out / "backend" / "Cargo.toml", version)
 
-    zpath = ROOT / "dist" / f"{ident}.c7s.zip"
+    zpath = ROOT / "dist" / (f"{ident}-{version}.c7s.zip" if args.version else f"{ident}.c7s.zip")
     zpath.parent.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(zpath, "w", zipfile.ZIP_DEFLATED) as z:
         for p in sorted(out.rglob("*")):

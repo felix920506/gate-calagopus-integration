@@ -78,7 +78,9 @@ case "$cmd" in
   ext)
     "$ROOT/scripts/package-extension.py" >/dev/null
     mkdir -p panel/build/extensions
-    cp "$ROOT"/dist/*.c7s.zip panel/build/extensions/
+    # the unversioned local build only: two archives of one extension conflict
+    rm -f panel/build/extensions/*.c7s.zip
+    cp "$ROOT"/dist/dev_felix920506_gaterouting.c7s.zip panel/build/extensions/
     since=$(date -u +%Y-%m-%dT%H:%M:%SZ)
     panel up -d
     panel restart web

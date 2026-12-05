@@ -7,9 +7,9 @@ name: Extension
 # and builds the panel with it, as the panel itself does.
 # Publishing a GitHub release (made in the web interface, tag and release
 # together) runs the same checks on the tagged commit, then attaches the
-# archive and its SHA-256 to that release. The version comes from the tag
-# (v1.2 -> 1.2.0, see scripts/package-extension.py); the repository holds
-# none. To attach to a release that already exists, run this workflow by hand
+# archive, named with the version (dev_felix920506_gaterouting-1.2.0.c7s.zip),
+# and its SHA-256 to that release. The version comes from the tag (v1.2 ->
+# 1.2.0, see scripts/package-extension.py); the repository holds none. To attach to a release that already exists, run this workflow by hand
 # with its tag.
 
 on:
@@ -36,7 +36,6 @@ concurrency:
 
 env:
   PANEL_IMAGE: ${{ inputs.panel_image || 'calagopus/panel:heavy' }}
-  ARCHIVE: dev_felix920506_gaterouting.c7s.zip
   # set for a published release, or a manual run that attaches to one
   RELEASE_TAG: ${{ github.event.release.tag_name || inputs.release_tag }}
 
@@ -44,21 +43,27 @@ jobs:
   package:
     name: Package
     runs-on: ubuntu-24.04
+    outputs:
+      # dev_felix920506_gaterouting-1.2.0.c7s.zip for a release, without the
+      # version otherwise
+      archive: ${{ steps.build.outputs.archive }}
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ env.RELEASE_TAG }}
       - name: Build the archive
+        id: build
         run: |
           if [ -n "$RELEASE_TAG" ]; then
-            python3 scripts/package-extension.py --version "$RELEASE_TAG"
+            zip=$(python3 scripts/package-extension.py --version "$RELEASE_TAG")
           else
-            python3 scripts/package-extension.py
+            zip=$(python3 scripts/package-extension.py)
           fi
+          echo "archive=$(basename "$zip")" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v4
         with:
           name: extension
-          path: dist/${{ env.ARCHIVE }}
+          path: dist/${{ steps.build.outputs.archive }}
           if-no-files-found: error
 
   test:
@@ -99,12 +104,14 @@ jobs:
       - name: Pull ${{ env.PANEL_IMAGE }}
         run: docker pull -q "$PANEL_IMAGE"
       - name: Install and build
+        env:
+          ARCHIVE: ${{ needs.package.outputs.archive }}
         run: scripts/ext-build-check.sh "dist/$ARCHIVE" "$PANEL_IMAGE"
 
   release:
     name: Attach to the release
     if: github.event.release.tag_name != '' || inputs.release_tag != ''
-    needs: [build, test]
+    needs: [package, build, test]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -116,6 +123,7 @@ jobs:
       - name: Attach the archive
         env:
           GH_TOKEN: ${{ github.token }}
+          ARCHIVE: ${{ needs.package.outputs.archive }}
         run: |
           cd dist
           sha256sum "$ARCHIVE" > "$ARCHIVE.sha256"
