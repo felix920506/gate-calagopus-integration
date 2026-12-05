@@ -1,6 +1,6 @@
-import { Alert, Badge, Button, Group, NumberInput, Select, Stack, Table, Text, TextInput } from '@mantine/core';
-import { useState } from 'react';
+import { Alert, Badge, Button, Group, Stack, Table, Text } from '@mantine/core';
 import { api, type Json } from './api.ts';
+import { AssignFields, HostnameLimit } from './HostnameForm.tsx';
 import { ServerRouting } from './ServerTypes.tsx';
 import { LoadError, Section, stateColor, useAction, useLoad, when } from './ui.tsx';
 
@@ -12,9 +12,6 @@ export default function AdminServerHostnames({ server }: { server: { uuid: strin
   const pending = useLoad<Json[]>(() => api.get('/pending'));
   const targets = useLoad<Json[]>(() => api.get('/targets'));
   const action = useAction();
-  const [hostname, setHostname] = useState('');
-  const [target, setTarget] = useState<string | null>(null);
-  const [allocation, setAllocation] = useState<string | null>(null);
 
   const s = (info.data ?? [])[0];
   const waiting = (pending.data ?? []).find((p: Json) => p.server_uuid === server.uuid);
@@ -119,30 +116,7 @@ export default function AdminServerHostnames({ server }: { server: { uuid: strin
             </Table.Tbody>
           </Table>
         )}
-        {s && (
-          <Group align='end'>
-            <Text size='sm'>
-              {s.hostnames} of {s.hostname_limit} hostname(s) used.
-            </Text>
-            <NumberInput
-              size='xs'
-              w={140}
-              min={0}
-              max={64}
-              label='Hostname limit'
-              defaultValue={s.hostname_limit}
-              key={`${s.uuid}-${s.hostname_limit}`}
-              onBlur={(e) => {
-                const limit = Number(e.currentTarget.value);
-                if (limit !== s.hostname_limit)
-                  action.run(async () => {
-                    await api.put(`/servers/${server.uuid}/limit`, { limit });
-                    info.reload();
-                  }, 'Limit saved.');
-              }}
-            />
-          </Group>
-        )}
+        {s && <HostnameLimit server={s} action={action} onSaved={info.reload} />}
       </Section>
 
       <Section title='Assign a hostname'>
@@ -157,59 +131,14 @@ export default function AdminServerHostnames({ server }: { server: { uuid: strin
           </Text>
         )}
         <Group align='end'>
-          <TextInput
-            label='Hostname'
-            w={280}
-            placeholder='play.example.com'
-            value={hostname}
-            onChange={(e) => setHostname(e.currentTarget.value)}
+          <AssignFields
+            server={server.uuid}
+            allocations={s?.allocations ?? []}
+            targets={targets.data ?? []}
+            disabled={full || excluded}
+            action={action}
+            onAssigned={reload}
           />
-          <Select
-            label='Edge target'
-            clearable
-            placeholder="zone's default"
-            w={240}
-            data={(targets.data ?? []).map((t: Json) => ({ value: t.uuid, label: t.name }))}
-            value={target}
-            onChange={setTarget}
-          />
-          <Select
-            label='Allocation'
-            clearable
-            placeholder='follow primary'
-            w={200}
-            data={(s?.allocations ?? []).map((a: Json) => ({
-              value: a.uuid,
-              label: `${a.ip}:${a.port}${a.primary ? ' (primary)' : ''}`,
-            }))}
-            value={allocation}
-            onChange={setAllocation}
-          />
-          <Button
-            loading={action.busy}
-            disabled={!hostname || full || excluded}
-            onClick={() =>
-              action
-                .run(
-                  () =>
-                    api.post('/hostnames', {
-                      server: server.uuid,
-                      hostname,
-                      target_uuid: target,
-                      allocation_uuid: allocation,
-                    }),
-                  `Assigned ${hostname}. DNS follows once every ingress gateway carries it.`,
-                )
-                .then((ok) => {
-                  if (ok) {
-                    setHostname('');
-                    reload();
-                  }
-                })
-            }
-          >
-            Assign
-          </Button>
         </Group>
       </Section>
     </Stack>

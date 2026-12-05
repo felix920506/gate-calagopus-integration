@@ -1,6 +1,6 @@
 import { axiosInstance } from '@/api/axios.ts';
 
-// Admin API of the extension (backend: routes/admin.rs). Responses keep the
+// Admin API of the extension (backend: routes/admin/). Responses keep the
 // backend's snake_case keys; the pages read them as-is.
 const base = '/api/admin/gate-routing';
 
