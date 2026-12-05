@@ -121,13 +121,6 @@ fn build(zone: &str, n: NewRec, id: Option<String>) -> Record {
     }
 }
 
-async fn verify(State(st): State<Shared>, h: HeaderMap) -> Response {
-    if !authed(&st, &h) {
-        return err(StatusCode::UNAUTHORIZED, 1000, "Invalid API Token");
-    }
-    ok(json!({"id": "mock", "status": "active"}))
-}
-
 async fn zones(State(st): State<Shared>, h: HeaderMap, Query(q): Query<HashMap<String, String>>) -> Response {
     if !authed(&st, &h) {
         return err(StatusCode::UNAUTHORIZED, 1000, "Invalid API Token");
@@ -314,7 +307,6 @@ async fn main() {
     }
     let st: Shared = Arc::new((Mutex::new(db), token));
     let app = Router::new()
-        .route("/client/v4/user/tokens/verify", get(verify))
         .route("/client/v4/zones", get(zones))
         .route("/client/v4/zones/{zone}/dns_records", get(list).post(create))
         .route("/client/v4/zones/{zone}/dns_records/batch", axum::routing::post(batch))

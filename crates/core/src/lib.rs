@@ -1,7 +1,7 @@
 //! Pure routing logic for the Gate × Calagopus integration.
 //!
-//! Nothing in this crate performs I/O; it is shared by the prototype CLI
-//! (`gatectl`) and, later, the Calagopus extension.
+//! Nothing in this crate performs I/O; the Calagopus extension runs it
+//! through `gate-sync`.
 
 pub mod dns;
 pub mod gateconfig;

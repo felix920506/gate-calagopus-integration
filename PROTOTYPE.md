@@ -2,7 +2,7 @@
 
 This repository implements [`docs/STUDY.md`](docs/STUDY.md) in two phases:
 
-1. **Core first:** a Rust workspace with the routing logic and API clients, plus `gatectl`, a command-line controller, tested in a Docker lab against real Gate instances and a real Calagopus database.
+1. **Core first:** a Rust workspace with the routing logic and API clients, tested in a Docker lab against real Gate instances and a real Calagopus database. (A command-line controller, `gatectl`, drove this phase; it was removed once the extension covered it.)
 2. **Extension:** a Calagopus panel extension (`dev.felix920506.gaterouting`) that runs the same logic inside the panel, with the configuration in the panel database, an admin page, a read-only page for users, and a background reconcile loop.
 
 Only Docker is needed: Rust builds run inside `rust:1-slim-bookworm` (`scripts/cargo.sh`), and the extension compiles inside Calagopus's own `:heavy` image.
@@ -12,17 +12,16 @@ Only Docker is needed: Rust builds run inside `rust:1-slim-bookworm` (`scripts/c
 | Path | What |
 |---|---|
 | `crates/core` (`gate-routing-core`) | Pure logic with no I/O. It covers:<br>• the model and Lite route type<br>• graph validation (DAG, D12/D14, trust coverage)<br>• path computation and route rendering<br>• Gate config parsing<br>• the Cloudflare DNS planner (create, update, delete, adopt, convert, conflict)<br>• the import classifier |
-| `crates/sync` (`gate-sync`) | One reconcile pass, shared by `gatectl` and the extension: probe, render, apply inner gateways first with ready-hop gating, then DNS for live hostnames. The caller persists what it learned about each gateway. |
+| `crates/sync` (`gate-sync`) | One reconcile pass, run by the extension: probe, render, apply inner gateways first with ready-hop gating, then DNS for live hostnames. The caller persists what it learned about each gateway. |
 | `crates/gate-client` | ConnectRPC/JSON client for `GetStatus`, `GetConfig` and `ApplyConfig`, with a primary and an optional fallback endpoint (D15) and the API URL rules. |
 | `crates/cloudflare` | Cloudflare v4 DNS records client: list by comment/name, CRUD, batch. |
-| `crates/gatectl` | Command-line controller reading a YAML file instead of the extension's tables. |
 | `crates/cf-mock` | In-memory fake of the Cloudflare endpoints used. It enforces CNAME exclusivity and all-or-nothing batches. |
 | `crates/mctools` | Two lab tools:<br>• `mc-echo`, a fake Minecraft backend that reports the hostname and client IP it sees and honours PROXY v1/v2<br>• `mcping`, a status/login client that can prepend a PROXY v2 header |
 | `extension/` | The Calagopus extension, in the archive layout: `Metadata.toml`, `backend/` (Rust), `frontend/` (React), `migrations/`. |
 | `scripts/package-extension.py` | Builds `dist/dev_felix920506_gaterouting.c7s.zip`, vendoring the four shared crates into `backend/vendor/`. |
 | `scripts/ext-dev-build.sh` | Dev loop: compiles the panel with the extension in a container made from the heavy image (about a minute per change). |
 | `deploy/` | Trial runbook, plus gateway host templates: Gate config for ingress and inner gateways, Caddy (token on the tailnet, tunnel and public doors), compose with an optional cloudflared, nftables, a tailnet policy fragment, the Cloudflare Tunnel setup script, and the Tailcat alternative. |
-| `lab/` | Compose lab, Gate bootstrap configs, panel seed, `gatectl.yaml`, and the `lab.sh`, `e2e.sh`, `ext-e2e.sh` and `import-demo.sh` scripts. |
+| `lab/` | Compose lab, Gate bootstrap configs, panel seed, and the `lab.sh`, `ext-e2e.sh` and other check scripts. |
 
 ## The extension
 
@@ -69,54 +68,26 @@ Admin endpoints live under `/api/admin/gate-routing/` and serve the extension's 
 
 The user endpoint `GET /api/client/servers/{server}/gate-routing` is documented in OpenAPI.
 
-## gatectl
-
-```
-gatectl probe     # status, inbound mode (direct/proxy) and trusted proxies of every gateway
-gatectl plan      # validate graph + hostnames, show per-gateway route diffs and the DNS plan
-gatectl apply     # apply inner gateways first (ready-hop gating), then DNS; --watch N to loop
-gatectl render GW # desired lite.routes of one gateway
-gatectl import    # classify live routes into hostnames / static / blocked; --write FILE
-gatectl pending   # servers without a hostname and the <uuid_short>.<zone> they would get
-```
-
-`gatectl.yaml` stands in for the extension's tables. Servers, nodes, locations and allocations are read from the Calagopus Postgres database, and nothing is written to it.
-
 ## Lab
 
 ```
-lab/lab.sh build      # compile gatectl and the lab tools into lab/.run/bin
+lab/lab.sh build      # compile the lab tools into lab/.run/bin
 lab/lab.sh up         # start the panel (heavy image) and the lab; seed the panel DB and the operator's edge records
 lab/lab.sh ext        # package the extension and install it in the lab panel (compiles on restart)
-lab/e2e.sh            # gatectl scenario (32 checks)
 lab/ext-e2e.sh        # extension scenario through its HTTP API (165 checks)
 lab/wings-check.sh    # after ext-e2e: a real Wings node and a real Minecraft server (30 checks)
 lab/lan-check.sh      # after ext-e2e: the LAN channel with deploy/gate unchanged (25 checks)
 lab/ui-smoke.sh       # after ext-e2e: every page in Chromium (Playwright), screenshots in lab/.run/ui/
-lab/import-demo.sh scan|commit   # gatectl import of a hand-written legacy setup
 lab/lab.sh ping 10.10.0.11:25565 --host survival.play.example.com --login
 ```
 
-The panel is at http://127.0.0.1:18000. `ext-e2e.sh` creates the admin `labadmin` / `lab-admin-password`. Each script resets the lab first: the seed empties the extension's tables and settings, so `gatectl` and the extension never manage the gateways at the same time.
+The panel is at http://127.0.0.1:18000. `ext-e2e.sh` creates the admin `labadmin` / `lab-admin-password`. Each script resets the lab first: the seed empties the extension's tables and settings.
 
 Topology:
 - `player` connects to the ingress gateways `gw-in-1` (whose API sits behind Caddy with a bearer token) and `gw-in-2`. Both are direct-mode and forward over PROXY to the proxy-mode inner gateways `gw-fra-a` and `gw-fra-b`, which reach node `fra-1`.
 - `gw-in-3` is a direct ingress that reaches node `ams-1` without any hop.
 - Edge targets are `edge-eu` (gw-in-1, gw-in-2) and `edge-ams` (gw-in-3), as operator-managed A records in the mock zone.
 - The panel container joins the lab's management network (10.50.0.3), so the extension can reach the gateway APIs and the Cloudflare mock.
-
-`e2e.sh` checks:
-- **Routing:** the real player IP survives two hops; MOTDs don't mix; unknown hosts are closed without an answer; Forge handshakes still match.
-- **PROXY behaviour:** spoofed headers are rejected, trusted ones honoured, and headerless connections accepted.
-- **Validation:** a link into a direct gateway is refused (D14).
-- **Inner gateway down:**
-  - failover to the other inner gateway works;
-  - an unreachable API doesn't block the apply;
-  - a new hostname goes live through the remaining hop;
-  - the gateway is re-added once it's back.
-- **Panel changes:** suspend and unsuspend from the panel DB.
-- **DNS:** records are tagged and DNS-only, and the edge records are untouched.
-- **Persistence:** a restarted gateway keeps its routes.
 
 `ext-e2e.sh` builds the same network through the extension's API, then checks:
 - **Setup:** admin login and settings; gateways probed on creation (through the token-protected API too); tokens never returned.

@@ -1,5 +1,4 @@
 /target
 /lab/.run
-/lab/gatectl-state.json
 /dist
 /lab/panel/build

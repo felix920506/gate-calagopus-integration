@@ -118,10 +118,6 @@ impl CloudflareClient {
         }
     }
 
-    pub async fn verify_token(&self) -> Result<serde_json::Value, CfError> {
-        Ok(self.send(self.http.get(format!("{}/user/tokens/verify", self.base))).await?.0)
-    }
-
     pub async fn find_zone(&self, name: &str) -> Result<Option<ZoneInfo>, CfError> {
         let (zones, _): (Vec<ZoneInfo>, _) = self
             .send(self.http.get(format!("{}/zones", self.base)).query(&[("name", name)]))

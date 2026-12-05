@@ -2,7 +2,7 @@
 """Assembles the Calagopus extension archive (.c7s.zip).
 
 The archive layout is Metadata.toml, backend/, frontend/, migrations/. The
-crates shared with gatectl (gate-routing-core, gate-client, cloudflare-dns,
+workspace crates (gate-routing-core, gate-client, cloudflare-dns,
 gate-sync) are vendored into backend/vendor/ with their workspace-inherited
 fields written out, because the extension is compiled inside the panel's
 Cargo workspace.

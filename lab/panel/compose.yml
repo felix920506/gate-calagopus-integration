@@ -1,5 +1,5 @@
-# Local Calagopus panel: the source of servers, nodes and allocations for
-# gatectl, and the host of the extension. Wings is not needed.
+# Local Calagopus panel: the host of the extension, with the seeded servers,
+# nodes and allocations. Wings is not needed.
 #
 # The heavy image compiles extensions placed in ./build/extensions on start
 # (lab.sh ext). Without any archive there it runs the stock panel.

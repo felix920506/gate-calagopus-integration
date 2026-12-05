@@ -1,10 +1,8 @@
 -- Seeds the local Calagopus DB with nodes, allocations and servers that
--- match the lab's fake backends. Idempotent. Wings is not involved: the
--- prototype only reads these tables.
+-- match the lab's fake backends. Idempotent. Wings is not involved.
 BEGIN;
 
--- Reset the extension's data (if installed) so gatectl and the extension do
--- not both manage the lab gateways.
+-- Reset the extension's data (if installed) so every scenario starts clean.
 DO $$ BEGIN
   IF to_regclass('public.gate_gateways') IS NOT NULL THEN
     TRUNCATE gate_hostnames, gate_pending_hostnames, gate_zones, gate_edge_target_gateways, gate_edge_targets,

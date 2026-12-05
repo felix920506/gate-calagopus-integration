@@ -73,18 +73,6 @@ The full runbook, with rollback steps, monitoring and the Cloudflare token permi
 - **Users** see their server's addresses and whether they are live on the server's **Hostnames** page.
 - **Timing:** changes reach the gateways within seconds, and a background pass re-checks everything every 30 seconds.
 
-## Without the panel: `gatectl`
-
-`gatectl` runs the same reconcile logic from a YAML file. It reads servers from the Calagopus database but never writes to it. It is useful for trying the routing outside the panel:
-
-```sh
-scripts/cargo.sh build --release -p gatectl
-gatectl -c gatectl.yaml plan               # show route and DNS diffs, write nothing
-gatectl -c gatectl.yaml apply --watch 30   # apply, then keep reconciling
-```
-
-The other commands are `probe`, `render`, `import` and `pending`. An example config is [`lab/gatectl.yaml`](lab/gatectl.yaml).
-
 ## Development
 
 All builds run in Docker, so no local Rust or Node toolchain is needed.
@@ -92,12 +80,11 @@ All builds run in Docker, so no local Rust or Node toolchain is needed.
 | Task | Command |
 |---|---|
 | Unit tests | `scripts/cargo.sh test --workspace` |
-| Build gatectl and the lab tools | `lab/lab.sh build` |
+| Build the lab tools (Cloudflare mock, fake backends, ping client) | `lab/lab.sh build` |
 | Start the lab: a panel, five Gate instances, a Cloudflare mock and fake backends | `lab/lab.sh up` |
 | Install the extension in the lab panel (http://127.0.0.1:18000) | `lab/lab.sh ext` |
 | Run the extension's end-to-end checks through its HTTP API | `lab/ext-e2e.sh` |
 | Open every page in Chromium and take screenshots (run after `ext-e2e`) | `lab/ui-smoke.sh` |
-| Run the gatectl end-to-end checks | `lab/e2e.sh` |
 | Fast extension compile loop | `scripts/ext-dev-build.sh` |
 | Install the archive into a fresh heavy-image container and build the panel with it, as the panel does on upload (what CI runs on x64 and Arm64) | `scripts/ext-build-check.sh` |
 | Server transfers through the panel's real completion endpoint (run after `demo.sh`) | `lab/transfer-check.sh` |

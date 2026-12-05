@@ -1,4 +1,4 @@
-//! One reconcile pass, shared by `gatectl` and the Calagopus extension:
+//! One reconcile pass, run by the Calagopus extension:
 //! probe every gateway, render, apply inner gateways first (ready-hop
 //! gating), then bring Cloudflare DNS in line for the hostnames that are live.
 //!

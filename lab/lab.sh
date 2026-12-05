@@ -1,14 +1,12 @@
 #!/usr/bin/env bash
-# Lab driver for the Gate × Calagopus prototype.
+# Lab driver for the Gate × Calagopus extension.
 #
 #   ./lab.sh build            build binaries (in Docker) into .run/bin
 #   ./lab.sh up               reset gateway configs, start lab, seed panel DB + DNS
 #   ./lab.sh down             stop the lab (panel stack is left running)
-#   ./lab.sh gatectl ARGS...  run gatectl in the lab
 #   ./lab.sh ping ARGS...     run mcping from the player container
 #   ./lab.sh dns              dump cf-mock records
 #   ./lab.sh seed-dns JSON    add a record to cf-mock (zone_id, name, type, content, comment)
-#   ./lab.sh e2e              run the end-to-end scenario (see e2e.sh)
 #   ./lab.sh ext              package the extension and install it in the panel
 #                             (the heavy image compiles it on restart)
 set -euo pipefail
@@ -19,7 +17,7 @@ cd "$LAB"
 compose() { docker compose -f "$LAB/compose.yml" "$@"; }
 panel() { docker compose -f "$LAB/panel/compose.yml" "$@"; }
 # add a record to cf-mock directly (as an operator or another tool would)
-seed() { compose exec -T gatectl bash -c "exec 3<>/dev/tcp/10.50.0.5/8787 && printf 'POST /_mock/records HTTP/1.0\r\nContent-Type: application/json\r\nContent-Length: %s\r\n\r\n%s' \"\${#1}\" \"\$1\" >&3 && cat <&3 >/dev/null" _ "$1"; }
+seed() { compose exec -T toolbox bash -c "exec 3<>/dev/tcp/10.50.0.5/8787 && printf 'POST /_mock/records HTTP/1.0\r\nContent-Type: application/json\r\nContent-Length: %s\r\n\r\n%s' \"\${#1}\" \"\$1\" >&3 && cat <&3 >/dev/null" _ "$1"; }
 
 cmd="${1:-}"; shift || true
 case "$cmd" in
@@ -27,7 +25,7 @@ case "$cmd" in
     "$ROOT/scripts/cargo.sh" build --release --workspace
     mkdir -p .run/bin
     docker run --rm -v gcp-cargo-target:/target -v "$LAB/.run/bin":/out -u "$(id -u):$(id -g)" debian:bookworm-slim \
-      sh -c 'cp --remove-destination /target/release/gatectl /target/release/cf-mock /target/release/mc-echo /target/release/mcping /out/'
+      sh -c 'cp --remove-destination /target/release/cf-mock /target/release/mc-echo /target/release/mcping /out/'
     ls -la .run/bin
     ;;
   up)
@@ -46,21 +44,18 @@ case "$cmd" in
     for i in 1 2; do
       until compose exec -T player true 2>/dev/null; do sleep 1; done
     done
-    until compose exec -T gatectl bash -c 'exec 3<>/dev/tcp/10.50.0.5/8787' 2>/dev/null; do sleep 1; done
+    until compose exec -T toolbox bash -c 'exec 3<>/dev/tcp/10.50.0.5/8787' 2>/dev/null; do sleep 1; done
     seed '{"zone_id":"zone-example","name":"edge-eu.play.example.com","type":"A","content":"10.10.0.11","comment":"operator"}'
     seed '{"zone_id":"zone-example","name":"edge-eu.play.example.com","type":"A","content":"10.10.0.12","comment":"operator"}'
     seed '{"zone_id":"zone-example","name":"edge-ams.play.example.com","type":"A","content":"10.10.0.13","comment":"operator"}'
     for g in gw-in-2:10.50.0.12:8080 gw-in-3:10.50.0.13:8080 gw-fra-a:10.50.0.21:8080 gw-fra-b:10.50.0.22:8080 gw-in-1:10.50.0.11:8443; do
       ip=${g#*:}; ip=${ip%:*}; port=${g##*:}
-      until compose exec -T gatectl bash -c "exec 3<>/dev/tcp/$ip/$port" 2>/dev/null; do sleep 1; done
+      until compose exec -T toolbox bash -c "exec 3<>/dev/tcp/$ip/$port" 2>/dev/null; do sleep 1; done
     done
     echo "lab is up"
     ;;
   down)
     compose down --remove-orphans
-    ;;
-  gatectl)
-    compose exec -T gatectl /opt/bin/gatectl "$@"
     ;;
   ping)
     compose exec -T player /opt/bin/mcping "$@"
@@ -69,11 +64,8 @@ case "$cmd" in
     seed "$1"
     ;;
   dns)
-    compose exec -T gatectl bash -c 'exec 3<>/dev/tcp/10.50.0.5/8787 && printf "GET /_mock/records HTTP/1.0\r\n\r\n" >&3 && sed "1,/^\r$/d" <&3'
+    compose exec -T toolbox bash -c 'exec 3<>/dev/tcp/10.50.0.5/8787 && printf "GET /_mock/records HTTP/1.0\r\n\r\n" >&3 && sed "1,/^\r$/d" <&3'
     echo
-    ;;
-  e2e)
-    exec "$LAB/e2e.sh"
     ;;
   ext)
     "$ROOT/scripts/package-extension.py" >/dev/null

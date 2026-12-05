@@ -271,25 +271,6 @@ impl PanelSnapshot {
             })?;
         Some(join_host_port(&host, alloc.port))
     }
-
-    pub fn find_server(&self, key: &str) -> Option<&Server> {
-        let key_l = key.to_ascii_lowercase();
-        if let Ok(u) = key.parse::<Uuid>() {
-            if let Some(s) = self.servers.get(&u) {
-                return Some(s);
-            }
-        }
-        self.servers
-            .values()
-            .find(|s| s.uuid_short == key_l)
-            .or_else(|| {
-                let mut by_name = self.servers.values().filter(|s| s.name.eq_ignore_ascii_case(key));
-                match (by_name.next(), by_name.next()) {
-                    (Some(s), None) => Some(s),
-                    _ => None,
-                }
-            })
-    }
 }
 
 pub fn join_host_port(host: &str, port: u16) -> String {

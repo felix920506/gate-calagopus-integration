@@ -107,9 +107,6 @@ impl DnsOp {
             DnsOp::Conflict { .. } => 5,
         }
     }
-    pub fn is_write(&self) -> bool {
-        !matches!(self, DnsOp::Conflict { .. })
-    }
 }
 
 /// What is currently in the zone.

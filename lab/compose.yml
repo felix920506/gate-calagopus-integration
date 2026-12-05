@@ -1,9 +1,9 @@
-# Gate × Calagopus prototype lab.
+# Gate × Calagopus lab.
 #
 #   player (10.10.0.2) ──public──▶ gw-in-1/2 (direct) ──transit, PROXY──▶ gw-fra-a/b (proxy) ──dc-fra──▶ node-fra
 #                       └─public─▶ gw-in-3  (direct) ─────────────────────────────────────────dc-ams──▶ node-ams
 #
-# Management (Gate APIs, cf-mock, gatectl) lives on `mgmt`. gw-in-1's API is
+# Management (Gate APIs, cf-mock, the panel) lives on `mgmt`. gw-in-1's API is
 # only reachable through Caddy (bearer token); the others bind on mgmt.
 # Started by ./lab.sh, which copies gates/*.yml into .run/ first, because
 # ApplyConfig(persist) rewrites the config file.
@@ -105,22 +105,13 @@ services:
       public: { ipv4_address: 10.10.0.2 }
       transit: { ipv4_address: 10.20.0.99 }
 
-  # Controller. Reads the panel DB over the panel project's network.
-  gatectl:
+  # Toolbox on the management network (seeds the Cloudflare mock, waits for
+  # the gateway APIs).
+  toolbox:
     <<: *tools
     command: ["sleep", "infinity"]
-    working_dir: /lab
-    environment:
-      GATECTL_CONFIG: /lab/gatectl.yaml
-      GW_IN_1_TOKEN: ${GW_IN_1_TOKEN:-lab-token-gw-in-1}
-      CF_API_TOKEN: lab-cf-token
-    volumes:
-      - ./.run/bin:/opt/bin:ro
-      - /etc/ssl/certs:/etc/ssl/certs:ro
-      - ./:/lab
     networks:
       mgmt: { ipv4_address: 10.50.0.4 }
-      panel: {}
 
 networks:
   public: { ipam: { config: [{ subnet: 10.10.0.0/24 }] } }

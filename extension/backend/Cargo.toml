@@ -24,7 +24,7 @@ garde = { workspace = true }
 utoipa = { workspace = true }
 utoipa-axum = { workspace = true }
 
-# Shared with the gatectl prototype; vendored into backend/vendor by
+# Workspace crates, vendored into backend/vendor by
 # scripts/package-extension.py.
 gate-routing-core = { path = "vendor/gate-routing-core" }
 gate-client = { path = "vendor/gate-client" }

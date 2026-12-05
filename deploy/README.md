@@ -171,7 +171,7 @@ From then on:
 - **Removal limit.** A pass that would remove more than *N* hostnames from one gateway, or delete more than *N* records in one zone, removes nothing. It reports the removals on the Overview tab, where **Sync and allow removals** carries them out after you have checked them.
 - **Invalid hostnames are kept.** A hostname that becomes invalid (for example a newly reserved name) keeps its existing routes and record until you fix or delete it.
 - **DNS ownership.**
-  - The panel modifies only records tagged with its own installation id. Records from another panel (say staging), from gatectl, or made by hand are never touched.
+  - The panel modifies only records tagged with its own installation id. Records from another panel (say staging) or made by hand are never touched.
   - An existing record at a name you assign is reported as a **conflict**, not overwritten.
   - If you clone the production database into a staging panel, change `gate_meta.instance_id` there **before** its first sync.
 - **Secrets.** Changing a gateway's API URL or fallback URL, or the Cloudflare API base, requires entering the token again (and the Access secret, for the fallback URL), so a stored secret is never sent somewhere new. The Access secret is sent only to the fallback. Redirects are never followed.

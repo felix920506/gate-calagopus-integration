@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # End-to-end checks for the Calagopus extension: configures the lab topology
-# through the extension's admin API (the same network gatectl.yaml describes),
+# through the extension's admin API (the network lab/compose.yml builds),
 # then checks routing, DNS, the pending queue, limits and the user API.
 #
 # Needs the extension installed in the lab panel (./lab.sh ext).
