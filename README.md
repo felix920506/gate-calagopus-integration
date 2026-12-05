@@ -11,7 +11,7 @@ The panel extension:
 - shows users their server's addresses, read-only;
 - leaves out servers that aren't Minecraft Java (Bedrock, other games, bots). It recognizes them from their egg, and admins can override that per egg or per server.
 
-> **Status:** ready for a trial deployment. The design and its decisions are in [`docs/STUDY.md`](docs/STUDY.md), and what is still untested is in [Known limits](deploy/README.md#known-limits-of-the-trial-build).
+> **Status:** ready for a trial deployment. The design and its decisions are in [`docs/STUDY.md`](docs/STUDY.md), and the known limits in [`deploy/README.md`](deploy/README.md#known-limits-of-the-trial-build).
 
 ## How it works
 
@@ -63,7 +63,7 @@ You need:
    4. import the existing routes, or start from scratch.
 5. **Go live one gateway at a time** by switching it from observe to managed.
 
-The full runbook, with rollback steps, monitoring and the Cloudflare token permissions, is in **[`deploy/README.md`](deploy/README.md)**. Read it before a production trial.
+Safety nets, rollback steps, monitoring and the Cloudflare token permissions are in **[`deploy/README.md`](deploy/README.md)**. Read it before a production trial.
 
 ## Use
 
@@ -75,30 +75,13 @@ The full runbook, with rollback steps, monitoring and the Cloudflare token permi
 
 ## Development
 
-All builds run in Docker, so no local Rust or Node toolchain is needed.
-
-| Task | Command |
-|---|---|
-| Unit tests | `scripts/cargo.sh test --workspace` |
-| Build the lab tools (Cloudflare mock, fake backends, ping client) | `lab/lab.sh build` |
-| Start the lab: a panel, five Gate instances, a Cloudflare mock and fake backends | `lab/lab.sh up` |
-| Install the extension in the lab panel (http://127.0.0.1:18000) | `lab/lab.sh ext` |
-| Run the extension's end-to-end checks through its HTTP API | `lab/ext-e2e.sh` |
-| Open every page in Chromium and take screenshots (run after `ext-e2e`) | `lab/ui-smoke.sh` |
-| Fast extension compile loop | `scripts/ext-dev-build.sh` |
-| Install the archive into a fresh heavy-image container and build the panel with it, as the panel does on upload (what CI runs on x64 and Arm64) | `scripts/ext-build-check.sh` |
-| Server transfers through the panel's real completion endpoint (run after `demo.sh`) | `lab/transfer-check.sh` |
-| A real Calagopus Wings node: create, install, route, stop, exclude and delete a real Minecraft server (run after `ext-e2e`; downloads the server jar) | `lab/wings-check.sh` |
-| The LAN channel on a Docker LAN, using the gateway kit from `deploy/gate` unchanged (run after `ext-e2e`) | `lab/lan-check.sh` |
-| Click-through demo: a configured setup with demo accounts, exposed on `DEMO_BIND` for a browser and a Minecraft client | `DEMO_BIND=<ip> lab/demo.sh` (add `DEMO_CF_TOKEN_FILE` and `DEMO_CF_ZONE` for a real Cloudflare zone) |
-
-**Releasing:** create the release in GitHub's web interface with a new tag such as `v1.2.0` (or `v1.2`, which becomes 1.2.0). The tag is the version: nothing in the repository needs bumping. Publishing the release runs CI on the tagged commit, which stamps that version into the package and attaches `dev_felix920506_gaterouting-1.2.0.c7s.zip` (the version in the name) and its `.sha256` to the release once the x64 and Arm64 builds pass (a few minutes). A tag that isn't a version fails at once and attaches nothing. To attach to a release that already exists, run the **Extension** workflow by hand (Actions → Extension → Run workflow) with its tag. Local builds are versioned `0.0.0-dev`, named without a version; `scripts/package-extension.py --version v1.2` stamps one and puts it in the name.
-
-The repository layout, the lab topology and what each test checks are in [`PROTOTYPE.md`](PROTOTYPE.md).
+All builds and tests run in Docker. Unit tests: `scripts/cargo.sh test --workspace`. The lab (a real panel, five Gate instances and a Cloudflare mock), the end-to-end checks, the repository layout and how releases are made are in [`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md).
 
 ## Documents
 
-- [`docs/STUDY.md`](docs/STUDY.md): the design study, covering requirements, decisions D1–D18, findings and the outside review (§23).
 - [`INSTALL.md`](INSTALL.md): the install guides (from scratch, onto an existing setup, upgrade).
-- [`deploy/README.md`](deploy/README.md): the trial deployment runbook.
-- [`PROTOTYPE.md`](PROTOTYPE.md): the code layout, the lab and the test coverage.
+- [`deploy/gate/README.md`](deploy/gate/README.md): setting up a gateway host.
+- [`deploy/README.md`](deploy/README.md): operating it: safety nets, rollback, monitoring, known limits.
+- [`docs/STUDY.md`](docs/STUDY.md): the design, with decisions D1–D18.
+- [`docs/FINDINGS.md`](docs/FINDINGS.md): dated findings, the outside review (§23) and scope changes (§24).
+- [`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md): the code layout, the lab and the tests.

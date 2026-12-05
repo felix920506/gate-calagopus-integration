@@ -10,11 +10,11 @@ There are three paths. Pick the one that matches what you run today:
 
 Complete example files (the panel's compose file, a gateway's `.env`, compose and Gate configs, and what the panel writes into them) are at the end: [Sample files](#sample-files).
 
-Every path ends the same way. Gateways join in **observe** mode, so the panel only shows what it would change. Nothing changes for players or in DNS until you switch a gateway to **managed**. The details behind each step (channels, firewall, safety nets, rollback) are in the runbook, [`deploy/README.md`](deploy/README.md).
+Every path ends the same way. Gateways join in **observe** mode, so the panel only shows what it would change. Nothing changes for players or in DNS until you switch a gateway to **managed**. Gateway hosts are set up with the gateway guide, [`deploy/gate/README.md`](deploy/gate/README.md); safety nets, rollback and monitoring are in [`deploy/README.md`](deploy/README.md).
 
 ## Requirements
 
-- **Panel:** Calagopus **1.2.11 or newer**, with the `:heavy` image, which compiles extensions.
+- **Panel:** Calagopus **1.2.11 or newer**, with the `:heavy` image, which compiles extensions. With several panel processes, only the primary one (`APP_PRIMARY`) runs the background sync.
 - **Gateways:** Gate **v0.83.4 or newer** in Lite mode, with Docker Compose on each gateway host.
 - **DNS:** a Cloudflare zone and a custom API token with `Zone → DNS → Edit` and `Zone → Zone → Read` on that zone.
 - **Control channel:** one of these, so the panel can reach each gateway's API:
@@ -38,79 +38,48 @@ scripts/package-extension.py      # -> dist/dev_felix920506_gaterouting.c7s.zip
 
 ### A1. Set up each gateway host
 
-The full gateway guide, with how the panel authenticates on each channel and how to check it, is [`deploy/gate/README.md`](deploy/gate/README.md); complete example files are in [Sample files](#sample-files). The short version, on each gateway host:
+Follow the gateway guide, [`deploy/gate/README.md`](deploy/gate/README.md), steps 1 to 6 on each host: copy the kit, pick `ingress.yml` or `inner.yml`, create the API token, set up the channel (the tailnet, or the LAN), load the firewall, then start and verify. Keep each token: you enter it in the panel. Complete example files are in [Sample files](#sample-files).
 
-```sh
-sudo mkdir -p /opt/gate && sudo cp -r deploy/gate/. /opt/gate/ && cd /opt/gate
-mkdir -p gate && cp ingress.yml gate/config.yml        # or inner.yml for a gateway behind another gateway
-cp env.example .env && chmod 600 .env
-sed -i "s/^GATE_API_TOKEN=.*/GATE_API_TOKEN=$(openssl rand -hex 32)/" .env
-```
+For the LAN channel, the gateway trusts the panel's client certificate, which you download from the panel once the extension is installed (A2); finish that step afterwards.
 
-Keep a copy of the token: you enter it in the panel.
-
-Then choose the channel. Do **one** of the following:
-
-- **Tailnet:**
-  1. Merge [`deploy/tailscale/policy.hujson`](deploy/tailscale/policy.hujson) into your tailnet policy.
-  2. On the gateway, run `tailscale up --auth-key=<tag:gate key> --hostname=<name>`.
-  3. The panel's API URL is `http://<tailscale ip -4>:8444`.
-
-  Nothing else to enable: `:8444` is in the base Caddyfile.
-- **LAN** (the panel is on the same private network):
-  1. Run `./lan-tls.sh init <gateway LAN address>` and note the fingerprint it prints.
-  2. In the panel, download the client certificate from **Settings → LAN client certificate**. This is possible once the extension is installed (step A3).
-  3. Run `./lan-tls.sh trust-panel panel-client.pem`.
-  4. Set `LAN_PANEL_IPS` in `.env`, then run `cp lan-https.caddy enabled/`.
-  5. The panel's API URL is `https://<LAN address>:8446`.
-
-### A2. Firewall and start the gateway
-
-1. Adapt [`nftables.conf`](deploy/gate/nftables.conf): uncomment the LAN line if you chose the LAN, and for an inner gateway, restrict 25565 to `@upstreams`.
-2. Run `nft -f nftables.conf`.
-3. Start the gateway:
-
-   ```sh
-   docker compose up -d
-   docker compose logs gate | grep -E 'lite mode|auto config reload'
-   ```
-
-### A3. Install the extension
+### A2. Install the extension
 
 1. **Back up the panel database.**
-2. Upload the archive under **Admin → Extensions**. The panel compiles it in the background (1–3 minutes) and restarts onto it.
-3. For the tailnet channel, also install Tailscale on the panel's **host** with a `tag:gate-panel` key. The container reaches the tailnet through the host.
+2. Upload the archive under **Admin → Extensions**, or put it in the heavy image's `extensions/` directory and restart. The panel keeps serving the old binary while it compiles (1–3 minutes), then restarts onto it.
+3. For the tailnet channel, also install Tailscale on the panel's **host** with a `tag:gate-panel` key. The container reaches the tailnet through the host ([details](deploy/README.md#the-panel-host-on-the-tailnet)).
 
-### A4. Configure the panel
+### A3. Configure the panel
 
 Go to Admin → Extensions → Gate Routing → Configure.
 
 1. **Settings:**
-   - Enter the Cloudflare token, grace period, removal limit and reserved names.
+   - Enter the Cloudflare token, the reserved names, and the removal limit (default 10, see [Safety nets](deploy/README.md#safety-nets)).
+   - The grace period is how long a new server waits for an admin before a `<short id>.<default zone>` name is generated; 0 waits forever.
+   - Note the **installation id**: every DNS record the panel creates carries it.
 2. **Server types:**
    - Check that the eggs that aren't Minecraft Java are excluded: Bedrock, other games and bots.
    - Override any egg that is classified wrongly.
 3. **Gateways:** add each one with:
    - its API URL and token;
-   - its upstream address, egress IPs, and the nodes or locations it reaches.
+   - its upstream address (the `host:port` other gateways dial to reach it), egress IPs, and the nodes or locations it reaches.
 
-   For a LAN gateway, click **Fetch from gateway** and accept only if the fingerprint matches what `lan-tls.sh init` printed.
+   The panel probes it on creation and records its Gate version, inbound mode and trusted proxies. For a LAN gateway, click **Fetch from gateway** and accept only if the fingerprint matches what `lan-tls.sh init` printed.
 4. **Topology:**
-   - Add the links between gateways (inner gateways behind ingress ones).
-   - Add the edge targets: your A/AAAA names pointing at the ingress gateways.
-   - Add the zones, and mark one as the default.
+   - Add the links between gateways (inner gateways behind ingress ones). A link is refused if it would form a cycle, point at a direct-mode gateway (D14), or come from an upstream the target doesn't trust.
+   - Add the edge targets: your A/AAAA names pointing at the ingress gateways. You manage those records; the panel never touches them.
+   - Add the zones (the Cloudflare zone id is looked up if left empty), and mark one as the default for generated names.
    - Add node addresses wherever an allocation uses `0.0.0.0` or a private address.
 5. **Overview → Start from scratch.** Every routed server joins the pending queue. Excluded servers don't.
 
-### A5. Go live
+### A4. Go live
 
 1. Assign hostnames from the pending queue, or on a server's **Hostnames** tab.
 2. Check **Overview → Preview next pass** and **Gateways → Diff**.
-3. Switch the gateways to **managed**: inner gateways first, then one ingress gateway.
-4. Test with a Minecraft client.
+3. Switch the gateways to **managed**: inner gateways first, then one ingress gateway. If a gateway has routes the panel doesn't know about, the switch stops and lists them: import them, or confirm that they can go.
+4. Test with a Minecraft client: join through the managed ingress (`/etc/hosts` or the edge record) and check the server list MOTDs.
 5. Switch the remaining ingress gateways.
 
-From that point, the panel creates the DNS records (DNS-only CNAMEs) for hostnames that are live on every ingress gateway of their edge target.
+DNS changes only for hostnames that are live, meaning every ingress gateway of the hostname's edge target is managed and carries it. The panel then creates DNS-only CNAMEs tagged `calagopus-gate:<installation id>:<hostname id>`. Changes reach the gateways within seconds, and a background pass runs every 30 s.
 
 ---
 
@@ -152,11 +121,11 @@ A sample compose file with Caddy added next to an existing Gate is in [Sample fi
 
 ### B3. Install the extension
 
-Same as [A3](#a3-install-the-extension): back up the database, upload the archive, and put the panel host on the tailnet if you use one.
+Same as [A2](#a2-install-the-extension): back up the database, upload the archive, and put the panel host on the tailnet if you use one.
 
 ### B4. Configure, then import (don't start from scratch)
 
-1. Fill in **Settings**, **Server types**, **Gateways** and **Topology** as in [A4](#a4-configure-the-panel).
+1. Fill in **Settings**, **Server types**, **Gateways** and **Topology** as in [A3](#a3-configure-the-panel).
    - When you add each gateway, the panel probes it and records its version, inbound mode and trusted proxies. The gateway stays in observe mode.
    - Edge targets must name your existing A/AAAA records that point at the ingress gateways. The panel never edits those records.
 2. **Import** tab (also reached from **Overview → Import existing setup**). This scans every gateway's current `lite.routes` and shows the plan before you commit it:
@@ -181,7 +150,7 @@ Same as [A3](#a3-install-the-extension): back up the database, upload the archiv
 
 ### B5. Go live one gateway at a time
 
-Same order as [A5](#a5-go-live): inner gateways first, then one ingress gateway, test, then the rest.
+Same order as [A4](#a4-go-live): inner gateways first, then one ingress gateway, test, then the rest.
 
 - If a gateway has routes the panel doesn't know about when you switch it, the switch stops and lists them. Import them, or confirm that they can go.
 - The removal limit (default 10) holds back any pass that would drop many hostnames at once.
