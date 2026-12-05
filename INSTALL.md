@@ -8,6 +8,8 @@ There are three paths. Pick the one that matches what you run today:
 | A Calagopus panel and Gate gateways already carrying players, with routes and DNS records made by hand or by another tool | [B. Add to an existing setup](#b-add-to-an-existing-setup) |
 | An earlier build of this extension | [C. Upgrade an earlier build](#c-upgrade-an-earlier-build) |
 
+Complete example files (the panel's compose file, a gateway's `.env`, compose and Gate configs, and what the panel writes into them) are at the end: [Sample files](#sample-files).
+
 Every path ends the same way. Gateways join in **observe** mode, so the panel only shows what it would change. Nothing changes for players or in DNS until you switch a gateway to **managed**. The details behind each step (channels, firewall, safety nets, rollback) are in the runbook, [`deploy/README.md`](deploy/README.md).
 
 ## Requirements
@@ -39,7 +41,7 @@ scripts/package-extension.py      # -> dist/dev_felix920506_gaterouting.c7s.zip
 
 ### A1. Set up each gateway host
 
-The full gateway guide, with how the panel authenticates on each channel and how to check it, is [`deploy/gate/README.md`](deploy/gate/README.md). The short version, on each gateway host:
+The full gateway guide, with how the panel authenticates on each channel and how to check it, is [`deploy/gate/README.md`](deploy/gate/README.md); complete example files are in [Sample files](#sample-files). The short version, on each gateway host:
 
 ```sh
 sudo mkdir -p /opt/gate && sudo cp -r deploy/gate/. /opt/gate/ && cd /opt/gate
@@ -147,7 +149,7 @@ For each existing Gate instance:
     bind: 127.0.0.1:8080
   ```
 
-  Gate reloads `config.yml` automatically. Leave `persist` on (the default), so that applied routes survive a restart.
+  If the API isn't on yet, adding this block needs **one Gate restart**, which drops the players connected to it: Gate rejects it as a live reload (its log says `config reload rejected {"reason": "unsupported"}`) and keeps running without the API. Do it in a maintenance window, before B2. Leave `persist` on (the default), so that applied routes survive later restarts.
 - **The config file is rewritten.** Once managed, Gate writes `config.yml` back in expanded form, without comments, after each apply. Keep a copy of your hand-written file elsewhere.
 - **Inner gateways** (PROXY protocol behind another gateway): `proxyProtocolTrustedProxies` must list the egress IPs of every gateway that links to them. Gate doesn't hot-reload this list, so set it up now, with a CIDR wide enough for future upstreams.
 
@@ -161,7 +163,7 @@ cp env.example .env && chmod 600 .env       # set GATE_API_TOKEN (openssl rand -
 docker compose up -d caddy                  # Caddy only; your existing Gate keeps running
 ```
 
-Caddy uses host networking and proxies to `127.0.0.1:8080`, which is wherever your Gate's API listens. Then choose the channel and fallback as in [A1](#a1-set-up-each-gateway-host).
+A sample compose file with Caddy added next to an existing Gate is in [Sample files](#existing-gate-adding-the-api-front-next-to-it). Caddy uses host networking and proxies to `127.0.0.1:8080`, which is wherever your Gate's API listens. Then choose the channel and fallback as in [A1](#a1-set-up-each-gateway-host).
 
 **Firewall:** merge the API lines from [`nftables.conf`](deploy/gate/nftables.conf) into your existing rules, rather than loading the example as it is. Its input chain drops everything it doesn't list. In nftables, a drop in any table wins, so loading it next to your current rules would also block whatever else the host serves.
 
@@ -271,3 +273,305 @@ Gate itself is unchanged (v0.83.4), so players aren't affected by any of these s
   - for one gateway, use **Use the fallback** in its form;
   - on a gateway host, remove the file from `enabled/` and restart Caddy.
 - **Hostname routing for a kind of server:** set its egg, or a single server, to **Exclude** in Server types.
+
+---
+
+## Sample files
+
+Complete files for an example setup. Replace the example values (addresses from the documentation ranges `192.0.2.0/24`, `198.51.100.0/24` and `203.0.113.0/24`, and `example.com`) with yours.
+
+The example has two gateways:
+
+| Gateway | Role | Where | Reaches |
+|---|---|---|---|
+| `gw-eu` | ingress: players connect here (`eu.play.example.com` → `198.51.100.10`) | a VPS | `gw-home` |
+| `gw-home` | inner: only `gw-eu` connects, with PROXY protocol | next to the Wings node, at home | the node at `192.168.1.20` |
+
+The panel reaches both over the tailnet; `gw-eu` also has a Cloudflare Tunnel fallback.
+
+### Panel: `compose.yml`
+
+This is Calagopus's own [`compose.heavy.yml`](https://github.com/calagopus/panel/blob/release-1.2.11/compose.heavy.yml) (1.2.11). The extension needs nothing beyond the heavy image; the comments mark what it depends on.
+
+```yaml
+services:
+  web:
+    image: calagopus/panel:heavy                    # heavy: compiles extensions
+    restart: unless-stopped
+    stop_grace_period: 40s
+    environment:
+      - TZ=Europe/Berlin
+      - REDIS_URL=redis://cache
+      - DATABASE_URL=postgresql://panel:panel@db/panel
+      - DATABASE_MIGRATE=true                       # also runs the extension's migrations
+      - PORT=8000
+      - APP_DEBUG=false
+      - APP_LOG_DIRECTORY=/var/log/calagopus
+      - APP_PRIMARY=true                            # the primary instance runs the routing passes
+      - APP_ENABLE_WINGS_PROXY=true
+      - APP_ENCRYPTION_KEY=CHANGEME                 # also encrypts the gateway tokens: never change it
+      - APP_USE_DECRYPTION_CACHE=true
+      - APP_USE_INTERNAL_CACHE=true
+      - APP_DISABLE_EXTENSION_MANAGEMENT=false      # true blocks uploading extensions in the web interface
+    dns:
+      - 1.1.1.1
+      - 8.8.8.8
+      - 9.9.9.9
+    volumes:
+      - ./data:/var/lib/calagopus
+      - ./logs:/var/log/calagopus
+      - ./build/binaries:/app/binaries              # the compiled panel, kept across restarts
+      - ./build/translations:/app/translations
+      - ./build/extensions:/app/extensions          # uploaded archives
+      - ./build/extension-migrations:/app/repo/database/extension-migrations
+    ports:
+      - 8000:8000
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      - db
+      - cache
+
+  db:
+    image: calagopus/pgautoupgrade:18-alpine
+    restart: unless-stopped
+    environment:
+      - TZ=Europe/Berlin
+      - POSTGRES_USER=panel
+      - POSTGRES_PASSWORD=panel
+      - POSTGRES_DB=panel
+      - PGDATA=/data
+    volumes:
+      - ./postgres:/data
+
+  cache:
+    image: calagopus/valkey:latest
+    restart: unless-stopped
+    command: --protected-mode no --save 60 1
+    environment:
+      TZ: Europe/Berlin
+    volumes:
+      - ./cache:/data
+```
+
+The panel container reaches the gateways' `100.x` addresses through the host, so Tailscale runs on the **host**, not in this file:
+
+```sh
+sudo tailscale up --auth-key=<tag:gate-panel key> --hostname=panel
+```
+
+### Gateway: directory
+
+Each gateway host has the kit from [`deploy/gate/`](deploy/gate/) in `/opt/gate`:
+
+```
+/opt/gate/
+├── compose.yml              from the kit, unchanged
+├── Caddyfile                from the kit, unchanged
+├── .env                     yours (chmod 600)
+├── gate/
+│   └── config.yml           from ingress.yml or inner.yml; Gate rewrites it once managed
+├── enabled/                 the optional entry points this gateway uses
+│   └── cloudflare-tunnel.caddy
+├── lan/                     LAN channel only (lan-tls.sh writes it)
+├── lan-https.caddy, cloudflare-tunnel.caddy, public-https.caddy, lan-tls.sh, nftables.conf
+└── ...
+```
+
+### Gateway: `.env`
+
+`gw-eu`, tailnet with a Cloudflare Tunnel fallback:
+
+```sh
+# openssl rand -hex 32; the same value goes in the panel's API token field
+GATE_API_TOKEN=3f1c...64 hex characters...9a0b
+# from gate-api-tunnel.sh create gw-eu api-gw-eu.example.com (gw-eu.tunnel/gateway.env)
+CF_TUNNEL_TOKEN=eyJh...
+```
+
+`gw-home`, tailnet only:
+
+```sh
+GATE_API_TOKEN=8d2e...a different 64 hex characters...41c7
+```
+
+Other channels add their own lines, as in [`env.example`](deploy/gate/env.example):
+
+```sh
+LAN_PANEL_IPS=192.168.1.5/32                # LAN channel: the panel's LAN address
+API_HOSTNAME=gw-eu.api.example.com          # public HTTPS: this gateway's API name
+PANEL_IPS=203.0.113.10/32                   # public HTTPS: the panel's public address
+```
+
+### Gateway: `compose.yml`
+
+The kit's file, used unchanged on every gateway. Start it with `docker compose up -d`, or `docker compose --profile tunnel up -d` on a gateway with a Cloudflare Tunnel.
+
+```yaml
+services:
+  gate:
+    image: ghcr.io/minekube/gate:v0.83.4           # the tested release
+    network_mode: host
+    command: ["--config", "/etc/gate/config.yml"]
+    volumes: ["./gate:/etc/gate"]                   # writable: Gate saves the panel's routes here
+    restart: unless-stopped
+    stop_grace_period: 30s
+
+  caddy:                                            # the only way into Gate's API
+    image: caddy:2.10.2-alpine
+    network_mode: host
+    env_file: .env
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./enabled:/etc/caddy/enabled:ro
+      - ./lan:/etc/caddy/lan:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    restart: unless-stopped
+
+  cloudflared:                                      # only with --profile tunnel
+    profiles: [tunnel]
+    image: cloudflare/cloudflared:2025.11.1
+    network_mode: host
+    command: ["tunnel", "--no-autoupdate", "run"]
+    environment:
+      TUNNEL_TOKEN: ${CF_TUNNEL_TOKEN:-}
+    restart: unless-stopped
+
+volumes:
+  caddy-data:
+  caddy-config:
+```
+
+Host networking matters: Gate sees the players' real addresses, Caddy sees the tailnet interface, and Gate's API on `127.0.0.1:8080` is reachable by Caddy but not from outside.
+
+### Gate: `gate/config.yml` for an ingress gateway
+
+`gw-eu`, before the panel manages it:
+
+```yaml
+config:
+  bind: 0.0.0.0:25565
+  lite:
+    enabled: true                    # Lite mode: the panel manages lite.routes only
+    routes:
+      # until the panel takes over: refuse every hostname with a clear message
+      - host: '*'
+        backend: 127.0.0.1:1
+        fallback:
+          motd: "§cUnknown server address"
+          version: { name: Unknown, protocol: -1 }
+api:
+  enabled: true
+  bind: 127.0.0.1:8080               # loopback only: the API has no authentication
+```
+
+### Gate: `gate/config.yml` for an inner gateway
+
+`gw-home`. Only `gw-eu` connects, so it takes PROXY protocol, and trusts only `gw-eu`'s egress address:
+
+```yaml
+config:
+  bind: 0.0.0.0:25565
+  proxyProtocol: true                # every connection must carry a PROXY header
+  proxyProtocolTrustedProxies:       # egress IPs of the gateways that link here;
+    - 198.51.100.10/32               # restart Gate after changing this list
+  lite:
+    enabled: true
+    routes:
+      - host: '*'
+        backend: 127.0.0.1:1
+        fallback:
+          motd: "§cUnknown server address"
+          version: { name: Unknown, protocol: -1 }
+api:
+  enabled: true
+  bind: 127.0.0.1:8080
+```
+
+In the panel, `gw-home`'s upstream address is the one `gw-eu` dials (`100.x.y.z:25565` over the tailnet, or a public address), and `gw-eu`'s egress IPs must include `198.51.100.10`. The panel checks both.
+
+### Gate: what the panel writes
+
+Once a gateway is managed, the panel replaces `lite.routes` and Gate saves the whole file in expanded form, comments removed; everything outside `lite.routes` stays as you wrote it. With one server, `survival` (allocation `192.168.1.20:25565` on the home node), and the hostname `survival.play.example.com`:
+
+On `gw-eu`, a hop to the inner gateway. With two inner gateways reaching the node, `backend` would list both, with `strategy: sequential` to try them in order.
+
+```yaml
+    routes:
+      - host: survival.play.example.com
+        backend: 100.64.0.12:25565   # gw-home's upstream address
+        cachePingTTL: -1s
+        fallback:
+          motd: §7survival §8- §coffline
+          version:
+            protocol: -1
+            name: Offline
+        proxyProtocol: true          # pass the player's address to gw-home
+      - host: '*'
+        backend: 127.0.0.1:1
+        fallback:
+          motd: §cUnknown server address
+          version:
+            protocol: -1
+            name: Unknown
+```
+
+On `gw-home`, the route to the server itself:
+
+```yaml
+    routes:
+      - host: survival.play.example.com
+        backend: 192.168.1.20:25565
+        cachePingTTL: 10s
+        fallback:
+          motd: §7survival §8- §coffline
+          version:
+            protocol: -1
+            name: Offline
+      - host: '*'
+        backend: 127.0.0.1:1
+        fallback:
+          motd: §cUnknown server address
+          version:
+            protocol: -1
+            name: Unknown
+```
+
+The offline MOTD, ping caching and PROXY protocol to the server can be changed per hostname in the panel. A suspended or installing server's route points at `127.0.0.1:1` with the matching MOTD.
+
+### Existing Gate: adding the API front next to it
+
+For [path B](#b-add-to-an-existing-setup): if Gate already runs from its own compose file, add Caddy to it rather than starting a second Gate. Gate keeps running; only the new service starts.
+
+```yaml
+services:
+  gate:                                             # your existing service, unchanged
+    image: ghcr.io/minekube/gate:v0.83.4
+    network_mode: host
+    command: ["--config", "/etc/gate/config.yml"]
+    volumes: ["./gate:/etc/gate"]
+    restart: unless-stopped
+
+  caddy:                                            # added
+    image: caddy:2.10.2-alpine
+    network_mode: host                              # needs to reach Gate's API on 127.0.0.1:8080
+    env_file: .env                                  # GATE_API_TOKEN, and the channel settings
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro         # copied from deploy/gate
+      - ./enabled:/etc/caddy/enabled:ro
+      - ./lan:/etc/caddy/lan:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    restart: unless-stopped
+
+volumes:
+  caddy-data:
+  caddy-config:
+```
+
+```sh
+docker compose up -d caddy                          # starts Caddy only; Gate is not recreated
+```
+
+Your Gate config needs the `api` block from the samples above (`bind: 127.0.0.1:8080`). If it isn't there yet, adding it needs one Gate restart (see [B1](#b1-check-the-existing-gateways)): Gate doesn't turn its API on through a live reload.

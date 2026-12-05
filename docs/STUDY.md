@@ -670,6 +670,7 @@ On the Tokyo VPS, with the lab panel and the real `whyment.ai` zone:
 | F36 | Access redirects requests without a valid service token to its login page (302), unless `service_auth_401_redirect` is set. | The script sets it. The client treats any 3xx as unauthorized and never follows redirects. |
 | F37 | `flush ruleset` in a host firewall file removes Tailscale's and Docker's tables until they restart. | The template replaces only its own table (`table inet gate; delete table inet gate`). |
 | F38 | Lab only: a reverse SSH tunnel whose client died left a server-side session holding the forwarded ports, so every reconnect failed with "remote port forwarding failed". | `ClientAliveInterval`/`ClientAliveCountMax` on the VPS's sshd. Another reason to carry hops on an overlay (F33). |
+| F39 | Gate rejects a live reload that turns its API on ("unsupported"), as for the trusted proxies (F29): an existing Gate without the API needs one restart before the panel can reach it. | INSTALL.md B1 says to do it in a maintenance window, before putting Caddy in front. |
 
 ## 20. Servers that are not Minecraft Java (2026-12-03)
 
