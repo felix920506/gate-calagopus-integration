@@ -21,8 +21,8 @@ on:
   workflow_dispatch:
     inputs:
       panel_image:
-        description: Heavy panel image to build against
-        default: calagopus/panel:1.2.11-heavy
+        description: Heavy panel image to build against (default the newest release)
+        default: calagopus/panel:heavy
       release_tag:
         description: Attach to this existing release (its tag); empty for a plain build
         default: ""
@@ -35,7 +35,7 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-  PANEL_IMAGE: ${{ inputs.panel_image || 'calagopus/panel:1.2.11-heavy' }}
+  PANEL_IMAGE: ${{ inputs.panel_image || 'calagopus/panel:heavy' }}
   ARCHIVE: dev_felix920506_gaterouting.c7s.zip
   # set for a published release, or a manual run that attaches to one
   RELEASE_TAG: ${{ github.event.release.tag_name || inputs.release_tag }}

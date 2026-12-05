@@ -7,20 +7,23 @@
 #
 #   scripts/ext-build-check.sh [ARCHIVE] [IMAGE]
 #     ARCHIVE  default dist/dev_felix920506_gaterouting.c7s.zip (built if missing)
-#     IMAGE    default calagopus/panel:1.2.11-heavy
+#     IMAGE    default calagopus/panel:heavy
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 ARCHIVE="${1:-$ROOT/dist/dev_felix920506_gaterouting.c7s.zip}"
-IMAGE="${2:-${PANEL_IMAGE:-calagopus/panel:1.2.11-heavy}}"
+IMAGE="${2:-${PANEL_IMAGE:-calagopus/panel:heavy}}"
 C="gcp-ext-check-$$"
 
 [ -f "$ARCHIVE" ] || "$ROOT/scripts/package-extension.py" >/dev/null
+# the newest build of the tag, falling back to the local copy when offline
+docker pull -q "$IMAGE" >/dev/null 2>&1 || echo "== could not pull $IMAGE; using the local copy"
 cleanup() { docker rm -f "$C" >/dev/null 2>&1 || true; }
 trap cleanup EXIT
 
 echo "== image $IMAGE ($(docker image inspect -f '{{.Architecture}}' "$IMAGE" 2>/dev/null || echo 'pulling'))"
 docker run -d --name "$C" -e APP_ENCRYPTION_KEY=build-check --entrypoint sleep "$IMAGE" infinity >/dev/null
 docker cp "$ARCHIVE" "$C:/tmp/ext.c7s.zip"
+docker exec "$C" panel-rs version | head -1
 
 echo "== inspect"
 docker exec "$C" panel-rs extensions inspect /tmp/ext.c7s.zip
