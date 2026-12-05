@@ -7,8 +7,10 @@ name: Extension
 # and builds the panel with it, as the panel itself does.
 # Publishing a GitHub release (made in the web interface, tag and release
 # together) runs the same checks on the tagged commit, then attaches the
-# archive and its SHA-256 to that release. The tag must be the version in
-# extension/backend/Cargo.toml, as vX.Y.Z or X.Y.Z.
+# archive and its SHA-256 to that release. The version comes from the tag
+# (v1.2 -> 1.2.0, see scripts/package-extension.py); the repository holds
+# none. To attach to a release that already exists, run this workflow by hand
+# with its tag.
 
 on:
   push:
@@ -21,6 +23,9 @@ on:
       panel_image:
         description: Heavy panel image to build against
         default: calagopus/panel:1.2.11-heavy
+      release_tag:
+        description: Attach to this existing release (its tag); empty for a plain build
+        default: ""
 
 permissions:
   contents: read
@@ -32,6 +37,8 @@ concurrency:
 env:
   PANEL_IMAGE: ${{ inputs.panel_image || 'calagopus/panel:1.2.11-heavy' }}
   ARCHIVE: dev_felix920506_gaterouting.c7s.zip
+  # set for a published release, or a manual run that attaches to one
+  RELEASE_TAG: ${{ github.event.release.tag_name || inputs.release_tag }}
 
 jobs:
   package:
@@ -39,18 +46,15 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - name: Check the tag matches the extension version
-        if: github.event_name == 'release'
-        env:
-          TAG: ${{ github.event.release.tag_name }}
-        run: |
-          version=$(python3 -c 'import tomllib; print(tomllib.load(open("extension/backend/Cargo.toml","rb"))["package"]["version"])')
-          if [ "$TAG" != "v$version" ] && [ "$TAG" != "$version" ]; then
-            echo "::error::release tag $TAG does not match the extension version $version in extension/backend/Cargo.toml; nothing was attached. Bump the version, or delete this release and its tag and make it again as v$version."
-            exit 1
-          fi
+        with:
+          ref: ${{ env.RELEASE_TAG }}
       - name: Build the archive
-        run: python3 scripts/package-extension.py
+        run: |
+          if [ -n "$RELEASE_TAG" ]; then
+            python3 scripts/package-extension.py --version "$RELEASE_TAG"
+          else
+            python3 scripts/package-extension.py
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: extension
@@ -62,6 +66,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.RELEASE_TAG }}
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace --locked
 
@@ -80,6 +86,8 @@ jobs:
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.RELEASE_TAG }}
       - uses: actions/download-artifact@v4
         with:
           name: extension
@@ -95,13 +103,12 @@ jobs:
 
   release:
     name: Attach to the release
-    if: github.event_name == 'release'
+    if: github.event.release.tag_name != '' || inputs.release_tag != ''
     needs: [build, test]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           name: extension
@@ -109,9 +116,8 @@ jobs:
       - name: Attach the archive
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.event.release.tag_name }}
         run: |
           cd dist
           sha256sum "$ARCHIVE" > "$ARCHIVE.sha256"
           # --clobber: re-running the job replaces the files instead of failing
-          gh release upload "$TAG" "$ARCHIVE" "$ARCHIVE.sha256" --clobber --repo "$GITHUB_REPOSITORY"
+          gh release upload "$RELEASE_TAG" "$ARCHIVE" "$ARCHIVE.sha256" --clobber --repo "$GITHUB_REPOSITORY"

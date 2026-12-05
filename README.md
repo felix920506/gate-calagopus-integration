@@ -105,7 +105,7 @@ All builds run in Docker, so no local Rust or Node toolchain is needed.
 | The LAN channel on a Docker LAN, using the gateway kit from `deploy/gate` unchanged (run after `ext-e2e`) | `lab/lan-check.sh` |
 | Click-through demo: a configured setup with demo accounts, exposed on `DEMO_BIND` for a browser and a Minecraft client | `DEMO_BIND=<ip> lab/demo.sh` (add `DEMO_CF_TOKEN_FILE` and `DEMO_CF_ZONE` for a real Cloudflare zone) |
 
-**Releasing:** bump `version` in `extension/backend/Cargo.toml`, push, then create the release in GitHub's web interface with a new tag `v<version>`. Publishing it runs CI on the tagged commit, which attaches `dev_felix920506_gaterouting.c7s.zip` and its `.sha256` to the release after the x64 and Arm64 builds pass (a few minutes). A tag that doesn't match the version fails at once and attaches nothing.
+**Releasing:** create the release in GitHub's web interface with a new tag such as `v1.2.0` (or `v1.2`, which becomes 1.2.0). The tag is the version: nothing in the repository needs bumping. Publishing the release runs CI on the tagged commit, which stamps that version into the package and attaches `dev_felix920506_gaterouting.c7s.zip` and its `.sha256` to the release once the x64 and Arm64 builds pass (a few minutes). A tag that isn't a version fails at once and attaches nothing. To attach to a release that already exists, run the **Extension** workflow by hand (Actions → Extension → Run workflow) with its tag. Local builds are versioned `0.0.0-dev`; `scripts/package-extension.py --version v1.2` stamps one.
 
 The repository layout, the lab topology and what each test checks are in [`PROTOTYPE.md`](PROTOTYPE.md).
 

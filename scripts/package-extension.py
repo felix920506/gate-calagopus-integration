@@ -9,8 +9,15 @@ Cargo workspace.
 
     scripts/package-extension.py            -> dist/<identifier>.c7s.zip
     scripts/package-extension.py --dir DIR  -> also leave the unpacked tree in DIR
+    scripts/package-extension.py --version v1.2
+                                            -> stamp this version into the archive
+
+The repository holds no release version: a release's version comes from its
+tag (CI passes it with --version). "v1.2", "1.2" and "1.2.0" all become
+1.2.0, the semver the panel and Cargo expect; pre-release and build suffixes
+are kept ("v2.0.0-rc.1"). Without --version the archive is 0.0.0-dev.
 """
-import argparse, shutil, sys, tomllib, zipfile
+import argparse, re, shutil, sys, tomllib, zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -58,10 +65,31 @@ def vendor_manifest(crate_dir: Path, ws: dict) -> str:
     return "\n".join(lines) + "\n"
 
 
+SEMVER = re.compile(r"^[vV]?(\d+)(?:\.(\d+))?(?:\.(\d+))?(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$")
+
+
+def normalize_version(v: str) -> str:
+    m = SEMVER.match(v.strip())
+    if not m:
+        sys.exit(f"--version {v!r}: expected a version such as v1.2.3, 1.2 or v2.0.0-rc.1")
+    major, minor, patch, pre, build = m.groups()
+    return f"{int(major)}.{int(minor or 0)}.{int(patch or 0)}{pre or ''}{build or ''}"
+
+
+def stamp_version(cargo_toml: Path, version: str):
+    text = cargo_toml.read_text()
+    new, n = re.subn(r'(?m)^version\s*=\s*"[^"]*"', f'version = "{version}"', text, count=1)
+    if n != 1:
+        sys.exit(f"{cargo_toml}: no version line to stamp")
+    cargo_toml.write_text(new)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--dir", help="unpacked output directory")
+    ap.add_argument("--version", help="release version, usually the release tag (v1.2.3)")
     args = ap.parse_args()
+    version = normalize_version(args.version) if args.version else "0.0.0-dev"
 
     meta = tomllib.loads((EXT / "Metadata.toml").read_text())
     ident = meta["package_name"].replace(".", "_")
@@ -76,6 +104,7 @@ def main():
         dst = out / "backend" / "vendor" / name
         shutil.copytree(src / "src", dst / "src")
         (dst / "Cargo.toml").write_text(vendor_manifest(src, ws))
+    stamp_version(out / "backend" / "Cargo.toml", version)
 
     zpath = ROOT / "dist" / f"{ident}.c7s.zip"
     zpath.parent.mkdir(parents=True, exist_ok=True)
@@ -86,6 +115,7 @@ def main():
                 z.writestr(rel + "/", "")  # the panel checks for directory entries
             else:
                 z.write(p, rel)
+    print(zpath, version, file=sys.stderr)
     print(zpath)
 
 

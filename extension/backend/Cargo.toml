@@ -2,7 +2,8 @@
 name = "dev_felix920506_gaterouting"
 description = "Hostname routing for Minecraft servers through Gate Lite gateways, with Cloudflare DNS."
 authors = ["felix920506"]
-version = "0.1.0"
+# Set when packaging: the release tag's version, or 0.0.0-dev (scripts/package-extension.py --version).
+version = "0.0.0-dev"
 edition = { workspace = true }
 
 [dependencies]
