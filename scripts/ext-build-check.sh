@@ -23,7 +23,7 @@ trap cleanup EXIT
 echo "== image $IMAGE ($(docker image inspect -f '{{.Architecture}}' "$IMAGE" 2>/dev/null || echo 'pulling'))"
 docker run -d --name "$C" -e APP_ENCRYPTION_KEY=build-check --entrypoint sleep "$IMAGE" infinity >/dev/null
 docker cp "$ARCHIVE" "$C:/tmp/ext.c7s.zip"
-docker exec "$C" panel-rs version | head -1
+docker exec "$C" panel-rs version | sed -n 1p   # sed reads it all: no SIGPIPE under pipefail
 
 echo "== inspect"
 docker exec "$C" panel-rs extensions inspect /tmp/ext.c7s.zip
