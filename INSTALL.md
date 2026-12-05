@@ -149,7 +149,7 @@ For each existing Gate instance:
     bind: 127.0.0.1:8080
   ```
 
-  If the API isn't on yet, adding this block needs **one Gate restart**, which drops the players connected to it: Gate rejects it as a live reload (its log says `config reload rejected {"reason": "unsupported"}`) and keeps running without the API. Do it in a maintenance window, before B2. Leave `persist` on (the default), so that applied routes survive later restarts.
+  Add it at the top level of `config.yml`, next to `config:` ([before and after](#existing-gate-the-config-edit)). If the API isn't on yet, adding this block needs **one Gate restart**, which drops the players connected to it: Gate rejects it as a live reload (its log says `config reload rejected {"reason": "unsupported"}`) and keeps running without the API. Do it in a maintenance window, before B2. Leave `persist` on (the default), so that applied routes survive later restarts.
 - **The config file is rewritten.** Once managed, Gate writes `config.yml` back in expanded form, without comments, after each apply. Keep a copy of your hand-written file elsewhere.
 - **Inner gateways** (PROXY protocol behind another gateway): `proxyProtocolTrustedProxies` must list the egress IPs of every gateway that links to them. Gate doesn't hot-reload this list, so set it up now, with a CIDR wide enough for future upstreams.
 
@@ -176,7 +176,7 @@ Same as [A3](#a3-install-the-extension): back up the database, upload the archiv
 1. Fill in **Settings**, **Server types**, **Gateways** and **Topology** as in [A4](#a4-configure-the-panel).
    - When you add each gateway, the panel probes it and records its version, inbound mode and trusted proxies. The gateway stays in observe mode.
    - Edge targets must name your existing A/AAAA records that point at the ingress gateways. The panel never edits those records.
-2. **Overview → Import.** This scans every gateway's current `lite.routes` and shows the plan before you commit it:
+2. **Import** tab (also reached from **Overview → Import existing setup**). This scans every gateway's current `lite.routes` and shows the plan before you commit it:
 
    | Existing route | Becomes |
    |---|---|
@@ -539,6 +539,87 @@ On `gw-home`, the route to the server itself:
 ```
 
 The offline MOTD, ping caching and PROXY protocol to the server can be changed per hostname in the panel. A suspended or installing server's route points at `127.0.0.1:1` with the matching MOTD.
+
+### Existing Gate: the config edit
+
+An existing `config.yml` needs **one addition**: the `api` block, at the top level (next to `config:`, not inside it). Everything else stays as it is, including your routes: the panel's import reads them.
+
+Before:
+
+```yaml
+config:
+  lite:
+    enabled: true
+    routes:
+      - host: server1.example.com
+        backend: 192.168.1.100:20000
+        proxyProtocol: true
+      - host: server2.example.com
+        backend: 192.168.1.100:20001
+```
+
+After your edit:
+
+```yaml
+config:
+  lite:
+    enabled: true
+    routes:                          # unchanged: import reads these
+      - host: server1.example.com
+        backend: 192.168.1.100:20000
+        proxyProtocol: true
+      - host: server2.example.com
+        backend: 192.168.1.100:20001
+api:                                 # added, at the top level
+  enabled: true
+  bind: 127.0.0.1:8080               # loopback only: Caddy is the way in
+```
+
+Then restart Gate once (`docker compose restart gate`, which drops connected players): Gate doesn't turn its API on through a live reload. After that, nothing in this file needs editing by hand.
+
+- **`bind`:** without one, Gate listens on `0.0.0.0:25565`. Keep whatever you have.
+- **Copy before the panel takes over:** once the gateway is managed, Gate rewrites this file (expanded, comments removed). Keep a copy of your version.
+- **An inner gateway** (other gateways connect to it with PROXY protocol) also needs `proxyProtocol: true` and `proxyProtocolTrustedProxies` under `config:`, as in the [inner sample](#gate-gateconfigyml-for-an-inner-gateway). If it already takes PROXY connections, it already has both.
+
+What import makes of these routes: each one whose `backend` is a server's allocation in the panel (here `192.168.1.100:20000`) becomes a hostname on that server. `proxyProtocol: true` is kept as that hostname's setting, so the server keeps receiving PROXY headers. If the panel lists the allocation under a different address (`0.0.0.0`, or a public IP), set the node's address in **Topology → Node addresses** first, or import reports the route as static rather than as the server's hostname.
+
+After you switch the gateway to managed, the panel writes the same routes back in its own form. It adds the offline MOTD and ping caching, which a hand-written route usually leaves out, and a catch-all for unknown hostnames:
+
+```yaml
+config:
+  lite:
+    enabled: true
+    routes:
+      - host: server1.example.com
+        backend: 192.168.1.100:20000
+        cachePingTTL: 10s
+        fallback:
+          motd: §7Survival §8- §coffline   # "<server name> - offline", from the panel's settings
+          version:
+            protocol: -1
+            name: Offline
+        proxyProtocol: true
+      - host: server2.example.com
+        backend: 192.168.1.100:20001
+        cachePingTTL: 10s
+        fallback:
+          motd: §7Creative §8- §coffline
+          version:
+            protocol: -1
+            name: Offline
+      - host: '*'
+        backend: 127.0.0.1:1
+        fallback:
+          motd: §cUnknown server address
+          version:
+            protocol: -1
+            name: Unknown
+api:
+  enabled: true
+  bind: 127.0.0.1:8080
+```
+
+**Gateways → Diff** shows exactly these changes before you switch.
 
 ### Existing Gate: adding the API front next to it
 
