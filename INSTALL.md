@@ -181,7 +181,8 @@ Same as [A3](#a3-install-the-extension): back up the database, upload the archiv
    | Existing route | Becomes |
    |---|---|
    | Host matching a server's allocation | A hostname on that server. An excluded server keeps it, and it is flagged. |
-   | Any other route (another backend, a catch-all, a fallback MOTD) | A static route, kept verbatim |
+   | Any other route (another backend, a glob, a fallback MOTD) | A static route, kept verbatim |
+   | Your own catch-all (`host: '*'`) | Kept, last in the list. The panel adds none, and drops the "Unknown server address" catch-all that its own templates used to suggest. |
    | A route the panel can't reproduce, for example: no edge target holds every gateway that carries it; the live path differs from the one your links compute; a hop without PROXY protocol | Listed as **blocked** with the reason. Fix the topology and scan again. |
 
    - **DNS:** an existing CNAME at an imported name is adopted. An A/AAAA record at that name that points at the edge target is converted to a CNAME (STUDY D13). Any other record at that name is reported as a **conflict** and left alone.
@@ -455,12 +456,11 @@ config:
   lite:
     enabled: true                    # Lite mode: the panel manages lite.routes only
     routes:
-      # until the panel takes over: refuse every hostname with a clear message
-      - host: '*'
+      # Gate needs at least one route; no player sends this host (.invalid
+      # never resolves). No catch-all: Gate closes connections for unknown
+      # hostnames without answering, so scanners learn nothing.
+      - host: unrouted.invalid         # fills the list: Gate needs one route
         backend: 127.0.0.1:1
-        fallback:
-          motd: "§cUnknown server address"
-          version: { name: Unknown, protocol: -1 }
 api:
   enabled: true
   bind: 127.0.0.1:8080               # loopback only: the API has no authentication
@@ -479,11 +479,8 @@ config:
   lite:
     enabled: true
     routes:
-      - host: '*'
+      - host: unrouted.invalid         # fills the list: Gate needs one route
         backend: 127.0.0.1:1
-        fallback:
-          motd: "§cUnknown server address"
-          version: { name: Unknown, protocol: -1 }
 api:
   enabled: true
   bind: 127.0.0.1:8080
@@ -508,13 +505,6 @@ On `gw-eu`, a hop to the inner gateway. With two inner gateways reaching the nod
             protocol: -1
             name: Offline
         proxyProtocol: true          # pass the player's address to gw-home
-      - host: '*'
-        backend: 127.0.0.1:1
-        fallback:
-          motd: §cUnknown server address
-          version:
-            protocol: -1
-            name: Unknown
 ```
 
 On `gw-home`, the route to the server itself:
@@ -529,14 +519,9 @@ On `gw-home`, the route to the server itself:
           version:
             protocol: -1
             name: Offline
-      - host: '*'
-        backend: 127.0.0.1:1
-        fallback:
-          motd: §cUnknown server address
-          version:
-            protocol: -1
-            name: Unknown
 ```
+
+The panel writes no catch-all (`host: '*'`): a player or scanner asking for any other address gets the connection closed with no answer, so the gateway doesn't advertise itself as a Minecraft server. A gateway with no hostnames gets only the `unrouted.invalid` route, because Gate refuses an empty list. To answer unknown addresses anyway, keep a catch-all in the gateway's config when you import it.
 
 The offline MOTD, ping caching and PROXY protocol to the server can be changed per hostname in the panel. A suspended or installing server's route points at `127.0.0.1:1` with the matching MOTD.
 
@@ -583,7 +568,7 @@ Then restart Gate once (`docker compose restart gate`, which drops connected pla
 
 What import makes of these routes: each one whose `backend` is a server's allocation in the panel (here `192.168.1.100:20000`) becomes a hostname on that server. `proxyProtocol: true` is kept as that hostname's setting, so the server keeps receiving PROXY headers. If the panel lists the allocation under a different address (`0.0.0.0`, or a public IP), set the node's address in **Topology → Node addresses** first, or import reports the route as static rather than as the server's hostname.
 
-After you switch the gateway to managed, the panel writes the same routes back in its own form. It adds the offline MOTD and ping caching, which a hand-written route usually leaves out, and a catch-all for unknown hostnames:
+After you switch the gateway to managed, the panel writes the same routes back in its own form. It adds the offline MOTD and ping caching, which a hand-written route usually leaves out, and no catch-all, so Gate closes connections for unknown hostnames without answering:
 
 ```yaml
 config:
@@ -607,13 +592,6 @@ config:
           version:
             protocol: -1
             name: Offline
-      - host: '*'
-        backend: 127.0.0.1:1
-        fallback:
-          motd: §cUnknown server address
-          version:
-            protocol: -1
-            name: Unknown
 api:
   enabled: true
   bind: 127.0.0.1:8080

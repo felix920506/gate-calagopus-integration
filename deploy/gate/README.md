@@ -106,8 +106,10 @@ Gate doesn't reload this list without a restart, and a restart drops the
 players connected through it, so use a range wide enough for future upstream
 gateways.
 
-Both templates already set what the panel needs: Lite mode on, a bootstrap
-catch-all route, and the API on `127.0.0.1:8080`. Keep a copy of the template:
+Both templates already set what the panel needs: Lite mode on, one
+placeholder route (Gate refuses an empty list; there is deliberately no
+catch-all, so unknown addresses get no answer), and the API on
+`127.0.0.1:8080`. Keep a copy of the template:
 once the panel manages the gateway, Gate rewrites `gate/config.yml` (without
 comments) after each change. The panel only ever changes `lite.routes`.
 

@@ -8,11 +8,10 @@ config:
   lite:
     enabled: true
     routes:
-      - host: '*'
+      # Gate needs one route; no player sends this host, and unknown hosts
+      # are closed without an answer (no catch-all).
+      - host: unrouted.invalid
         backend: 127.0.0.1:1
-        fallback:
-          motd: "§cUnknown server address (gw-fra-a)"
-          version: { name: Unknown, protocol: -1 }
 api:
   enabled: true
   bind: 10.50.0.21:8080

@@ -159,6 +159,10 @@ pub fn classify(
         let gw = gr.gateway;
         let mut earlier: Vec<&LiteRoute> = Vec::new();
         for route in gr.routes {
+            // panel-owned: the placeholder, and the catch-all older versions wrote
+            if route.is_placeholder() || crate::render::is_former_default_catch_all(route) {
+                continue;
+            }
             if route.is_catch_all() {
                 plan.catch_alls.insert(gw.to_string(), route.clone());
                 earlier.push(route);
@@ -376,7 +380,7 @@ pub fn classify(
     // exact routes on inner gateways that no ingress chain uses: keep verbatim
     for gr in live {
         for route in gr.routes {
-            if route.is_catch_all() || route.has_glob() {
+            if route.is_catch_all() || route.has_glob() || route.is_placeholder() {
                 continue;
             }
             let unused = route.host.iter().any(|h| {

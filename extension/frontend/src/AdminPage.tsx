@@ -1285,7 +1285,8 @@ function Import() {
               )),
             )}
             <Text size='sm' c='dimmed'>
-              Catch-alls kept on: {Object.keys(plan.catch_alls ?? {}).join(', ') || 'none'}
+              Your own catch-all (<code>host: '*'</code>) kept on: {Object.keys(plan.catch_alls ?? {}).join(', ') || 'none'}. The
+              panel adds none: without one, Gate closes connections for unknown addresses without answering.
             </Text>
           </Section>
           <Section title='Needs attention'>
@@ -1440,7 +1441,7 @@ function Settings() {
         <Text size='sm' c='dimmed'>
           Shown in the server list. {'{server}'} and {'{hostname}'} are replaced.
         </Text>
-        {['offline_motd', 'suspended_motd', 'installing_motd', 'catch_all_motd'].map((k) => (
+        {['offline_motd', 'suspended_motd', 'installing_motd'].map((k) => (
           <TextInput key={k} label={k.replace(/_/g, ' ')} value={r[k] ?? ''} onChange={(e) => setRender(k, e.currentTarget.value)} />
         ))}
       </Section>

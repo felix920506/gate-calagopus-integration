@@ -36,7 +36,7 @@ Upload the archive on a Calagopus `:heavy` deployment (Admin → Extensions), or
 
 ### What it adds
 
-- **Tables** (migrations under `extension/migrations`): gateways, reach, links, edge targets, zones, hostnames, static routes, catch-alls, the pending queue, and per-egg and per-server routing overrides (D16). It also adds `servers.gate_hostname_limit` (default 1, D6) and `nodes.gate_backend_host`.
+- **Tables** (migrations under `extension/migrations`): gateways, reach, links, edge targets, zones, hostnames, static routes, imported catch-alls, the pending queue, and per-egg and per-server routing overrides (D16). It also adds `servers.gate_hostname_limit` (default 1, D6) and `nodes.gate_backend_host`.
 - **`feature_limits.hostnames`** on the server API structs, settable through the panel's normal create and update server endpoints.
 - **Permissions:**
   - admin `gate-routing.read`, `gate-routing.manage` (hostnames, pending queue, sync) and `gate-routing.infrastructure` (gateways, graph, zones, tokens, import);
@@ -106,7 +106,7 @@ Topology:
 - The panel container joins the lab's management network (10.50.0.3), so the extension can reach the gateway APIs and the Cloudflare mock.
 
 `e2e.sh` checks:
-- **Routing:** the real player IP survives two hops; MOTDs don't mix; unknown hosts hit the catch-all; Forge handshakes still match.
+- **Routing:** the real player IP survives two hops; MOTDs don't mix; unknown hosts are closed without an answer; Forge handshakes still match.
 - **PROXY behaviour:** spoofed headers are rejected, trusted ones honoured, and headerless connections accepted.
 - **Validation:** a link into a direct gateway is refused (D14).
 - **Inner gateway down:**
@@ -132,7 +132,7 @@ Topology:
   - inner gateways are applied first;
   - hostnames go live, and `broken` (on a 0.0.0.0 allocation) explains why it is not;
   - DNS records are DNS-only, tagged CNAMEs.
-- **Routing:** the player IP survives two hops; generated hostnames route; direct ingress works; the catch-all answers unknown hosts.
+- **Routing:** the player IP survives two hops; generated hostnames route; direct ingress works; unknown hosts are closed without an answer.
 - **Server types (D16):**
   - the seeded Paper egg is detected as Java; the Bedrock and Rust eggs are excluded, with reasons;
   - "start from scratch" leaves their servers out of the queue, and assigning them a hostname is refused;

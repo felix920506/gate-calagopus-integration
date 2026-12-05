@@ -218,7 +218,7 @@ A pass costs one record listing per zone, plus one lookup for each hostname that
   - A real Calagopus Wings node in the lab (`lab/wings-check.sh`): servers created, installed, started, stopped and deleted through the panel, and a real Minecraft server reached through two gateway hops.
   - The LAN channel with the gateway kit unchanged, on a Docker LAN (`lab/lan-check.sh`), including the kit's firewall and refused intruders.
 - **Hostname rename:** remove the hostname and add the new one.
-- **Moving a hostname to another edge target** (or a transfer to a node only another region's gateways reach) is not make-before-break. The old gateways drop the route in the same pass in which the new ones add it, and the CNAME follows once the new target carries the hostname. Players whose resolver still has the old CNAME cached (up to Cloudflare's automatic TTL, 5 minutes) reach the old gateways' catch-all until it expires. Do it at a quiet time.
+- **Moving a hostname to another edge target** (or a transfer to a node only another region's gateways reach) is not make-before-break. The old gateways drop the route in the same pass in which the new ones add it, and the CNAME follows once the new target carries the hostname. Players whose resolver still has the old CNAME cached (up to Cloudflare's automatic TTL, 5 minutes) get the connection closed by the old gateways until it expires. Do it at a quiet time.
 
 ## Server transfers
 

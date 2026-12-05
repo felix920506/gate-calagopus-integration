@@ -211,7 +211,7 @@ r=$(api PUT $A/servers/$JS/routing '{"routing":"exclude"}')
 check "an admin excludes the running server" "$r" "HTTP 200"
 body POST $A/sync >/dev/null
 check "...its hostname is flagged" "$(body GET $A/hostnames | jq -r '.[]|select(.hostname=="wings.play.example.com").server_excluded')" "true"
-check "...and no longer routed" "$(ping 10.10.0.11:25565 --host wings.play.example.com)" "Unknown server address"
+check "...and no longer routed" "$(ping 10.10.0.11:25565 --host wings.play.example.com)" "unexpected end of file"
 api PUT $A/servers/$JS/routing '{"routing":null}' >/dev/null
 body POST $A/sync >/dev/null
 check "...back when the exclusion is lifted" "$(ping 10.10.0.11:25565 --host wings.play.example.com)" "wings-real"
@@ -229,7 +229,7 @@ else
   rec=""; for _ in $(seq 1 20); do rec=$(./lab.sh dns); [[ "$rec" != *wings.play.example.com* ]] && break; sleep 1; done
   check_not "...and its DNS record (background pass)" "$rec" "wings.play.example.com"
   p=$(sleep 6; ping 10.10.0.11:25565 --host wings.play.example.com)
-  check "...and its route" "$p" "Unknown server address"
+  check "...and its route" "$p" "unexpected end of file"
   down
 fi
 

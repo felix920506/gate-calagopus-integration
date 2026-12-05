@@ -25,6 +25,7 @@
 | D16 | **Only Minecraft Java servers get hostnames.** Each egg is classified automatically from what the panel stores about it, and admins can override the result per egg and per server. Excluded servers are not queued, never get a generated hostname, and cannot be assigned one. Hostnames they already have are flagged; they keep routing while the exclusion comes from detection alone, and stop routing (records kept) once an admin excludes the server or its egg (§23). See §20. |
 | D17 | **LAN control channel:** when the panel and a gateway share a private network, the primary channel may be HTTPS on the LAN with **self-signed certificates and no CA**. The panel pins the gateway's certificate(s), and the gateway's Caddy accepts only the panel's client certificate(s) (mutual TLS). Each trust list holds several certificates, so either side rotates without an outage. See §21. |
 | D18 | **Fallbacks can be switched off** panel-wide per kind (Cloudflare Tunnel, public HTTPS) and per gateway, keeping their configuration. On the gateway, every optional entry point (LAN, tunnel, public HTTPS) is a file in `enabled/`, so a gateway without a fallback exposes only its primary. See §22. |
+| D19 | **No catch-all by default.** A `host: "*"` route with a MOTD answers any address, telling every scanner there is a Minecraft server. Without one, Gate closes the connection for an unknown host without answering. The panel keeps only a catch-all the operator imported; a gateway with nothing to route gets the placeholder `unrouted.invalid` (Gate refuses an empty list). See §5.3. |
 
 ## 1. Scope
 
@@ -85,9 +86,9 @@
 | `GetConfig` → `{payload (YAML), version}`. `ApplyConfig{mergePatch, ifMatch (required), persist}`. | Per-gateway drift detection and optimistic concurrency, and the panel can import the current routes. | `gate_service.proto`, `api_handlers.go:93-146` |
 | `GetStatus` → `{version, mode, lite{connections, routes}}`. | Registering a gateway can check `mode == LITE`. | `gate_service.proto` |
 | A full `config` payload is decoded without defaults, and RFC 7396 replaces arrays. | Always use `mergePatch`. The panel owns the **whole** route list of a *managed* gateway. | `api_handlers.go:148` |
-| An empty `routes` list is invalid. | There is always a catch-all on every gateway. | `lite/config/config.go:110` |
+| An empty `routes` list is invalid. A host no route matches gets its connection closed with no answer (status and login alike; F40). | No catch-all by default (D19). A gateway with nothing to route gets one placeholder route, `unrouted.invalid` → `127.0.0.1:1` with no fallback. | `lite/config/config.go:110` |
 | **The Lite ping cache is keyed by `(backend address, protocol)`, not by virtual host.** | On a gateway-to-gateway hop, every hostname forwarded to the same next hops would share one cached MOTD. Hop routes use `cachePingTTL: -1s` (disabled); only the last hop caches (§15). | `lite/forward.go:502-506, 602` |
-| Lite dials each backend with the global `connectionTimeout` (default 5 s) and falls through `sequential` backends on dial errors only. A backend that answers (even with its catch-all) is final. | A hop list may only contain next hops that already carry the hostname (§8). Ingress gateways should lower `connectionTimeout`. | `session_client_handshake.go:130`, `lite/forward.go:322` |
+| Lite dials each backend with the global `connectionTimeout` (default 5 s) and falls through `sequential` backends on dial errors only. A backend that answers (even by closing the connection for an unknown host) is final. | A hop list may only contain next hops that already carry the hostname (§8). Ingress gateways should lower `connectionTimeout`. | `session_client_handshake.go:130`, `lite/forward.go:322` |
 | `persist: true` rewrites the gateway's `config.yml` with the **full effective config** (all defaults expanded, comments lost). | Operators should treat the file as machine-written and keep their bootstrap source elsewhere. | `api_handlers.go` persistConfig |
 | **The API has no auth or TLS.** | Every gateway runs the API on loopback behind Caddy with TLS and a bearer token (§9). | `internal/api/server.go:34-40` |
 
@@ -102,7 +103,7 @@ Setup is a first-run wizard on the extension's admin page. Both modes start the 
 
 ### 4.1 Start from scratch
 
-- The wizard shows the route diff for each gateway. Usually this is the bootstrap catch-all being replaced by the panel's catch-all. Confirming switches the gateway to `managed`.
+- The wizard shows the route diff for each gateway. Usually this is the bootstrap placeholder route being replaced by the panel's routes. Confirming switches the gateway to `managed`.
 - **Every existing server is put in the pending queue with no deadline.** Nothing is generated for them. They wait for an admin.
 - Servers **created after setup** follow the normal flow (§6.1): label → pending with a deadline → generated.
 
@@ -117,7 +118,7 @@ Setup is a first-run wizard on the extension's admin page. Both modes start the 
 | Exact host(s), one backend that resolves (IP, or a hostname resolved at import) to a node allocation `ip`/`ip_alias`/`gate_backend_host` + `port` that belongs to a server | **Hostname candidate** for that server. Multi-host routes are split into one candidate per host. Non-default options (`fallback`, `strategy`, `cachePingTTL`, `tcpShieldRealIP`, `proxyProtocol`) are kept in `route_overrides`. |
 | Backend is another registered gateway's `upstream_address` | **Chain hop.** The hostname is matched by following the hop to the next gateway's route. If that differs from the path the panel would compute, it is flagged and the admin must fix the links before committing. A hop into a `direct` gateway, or one without `proxyProtocol: true`, is **blocked** (D14); the operator has to switch that gateway to `proxy` mode before the import can be committed. |
 | Glob/wildcard, backends belonging to several servers, unknown backend, `modifyVirtualHost: true` to a non-gateway | **Static route**, kept verbatim on that gateway (§5.3, position preserved). |
-| `host: "*"` catch-all | Replaces the panel's default catch-all for that gateway. |
+| `host: "*"` catch-all | Kept for that gateway, last in its list (the panel renders none, D19). The catch-all older bootstrap templates and panel versions wrote (`127.0.0.1:1`, "§cUnknown server address") and the placeholder route are panel-owned and dropped. |
 | Exact host that an *earlier* glob already matches (so it is dead) | Flagged as shadowed and skipped by default. |
 
 **Server and DNS rules:**
@@ -170,7 +171,8 @@ Allocation address resolution and status handling are unchanged:
 
 1. Managed exact hostnames, sorted.
 2. Static routes for this gateway, in their stored order (imported globs etc.).
-3. The catch-all: imported or default `host: "*"` → `127.0.0.1:1` with `catch_all_motd`.
+3. The catch-all, only if one was imported (D19).
+4. If the list is still empty: the placeholder `unrouted.invalid` → `127.0.0.1:1`, because Gate refuses an empty list.
 
 Managed hostnames are always exact and are checked for uniqueness against static routes' exact hosts. Placing them first is therefore safe unless a static glob was *intended* to override one. That case is detected at assignment time and rejected ("hostname is shadowed by static route … on gw-x").
 
@@ -196,7 +198,7 @@ Gateways fall into two roles:
 - `from != to`. Each gateway's `upstream_address` is unique and is not any node allocation.
 - Every edge target has at least one ingress gateway, and **all of them have inbound mode `direct`**.
 - **Every link's `to` gateway has inbound mode `proxy`** (D14), and its trusted proxies cover `from.egress_ips`. It follows that `proxy` gateways are never ingress and `direct` gateways never have incoming links.
-- For every hostname, **every** ingress gateway of its target must reach `N`. If one can't, assigning that hostname is rejected (and an existing one becomes *unroutable on gw-x*). A partially reachable target would send some players to the catch-all depending on DNS round-robin.
+- For every hostname, **every** ingress gateway of its target must reach `N`. If one can't, assigning that hostname is rejected (and an existing one becomes *unroutable on gw-x*). A partially reachable target would drop some players depending on DNS round-robin.
 - **Warnings only:** gateways with no links and no reach; `direct` gateways not in any edge target (unreachable); `proxy` gateways with no incoming links; and edge targets whose name doesn't resolve.
 
 ## 6. Hostname lifecycle
@@ -250,7 +252,7 @@ Settings use `settings_deserializer`, with secrets stored via `write_serde_encry
 - `cloudflare_api_token` (secret);
 - `default_zone`, `hostname_grace_period` (15 minutes), `default_hostname_limit` (**1**);
 - `gate_sync_interval` (30 s), `dns_sync_interval` (5 minutes);
-- `offline_motd`, `catch_all_motd`, `reserved_names`;
+- `offline_motd`, `reserved_names`;
 - `setup_state`: `unconfigured | importing | done`.
 
 Gateways, links, targets and zones are relational data (§7.2), not settings.
@@ -391,7 +393,7 @@ loop on interval or kick:
       for each hop route (g, h) in desired[g]:
           ready = next hops n with h ∈ carried[n]
           if ready is empty: defer h (keep g's existing route for h, if any)
-          else backend = ready hops only            // a hop without h answers with its catch-all; Gate won't fail over
+          else backend = ready hops only            // a hop without h closes the connection; Gate won't fail over
       apply(g, desired[g])                            // GetConfig → compare → ApplyConfig{mergePatch, ifMatch, persist}
       carried[g] = hosts in desired[g] (or live hosts on error)
   live(h) = every ingress gateway of h's target is managed and carries h
@@ -399,7 +401,7 @@ loop on interval or kick:
 ```
 
 - **Order:** inner gateways are applied before the ingress gateways that forward to them, and DNS comes last. A newly created hostname therefore never resolves, or gets forwarded, to a gateway that doesn't know it yet.
-- **Removals** are applied in the same pass. A stale DNS record or outer route briefly hits an inner catch-all ("Unknown server address"), which is harmless.
+- **Removals** are applied in the same pass. A stale DNS record or outer route briefly reaches an inner gateway without the route, which closes the connection; harmless.
 - **Liveness is decided at the ingress.** An ingress route for a hostname exists only once some next hop carries it, recursively down to the last hop, so an ingress carrying it implies a working path. A new hostname can go live through a subset of hops while one inner gateway is down, and the missing hop is added on the next pass once it is back (verified in the lab).
 - **DNS never deletes a record just because its hostname is temporarily not live.** Only creation, adoption, conversion and retargeting wait for liveness; deletion happens only when the hostname itself is gone.
 - **An ingress gateway still in `observe` mode** makes the hostname *pending sync*, which blocks DNS.
@@ -429,7 +431,7 @@ loop on interval or kick:
 # ingress gateway
 config:
   bind: 0.0.0.0:25565
-  lite: { enabled: true, routes: [ { host: '*', backend: 127.0.0.1:1 } ] }
+  lite: { enabled: true, routes: [ { host: unrouted.invalid, backend: 127.0.0.1:1 } ] }
 api: { enabled: true, bind: 127.0.0.1:8080 }
 ```
 
@@ -439,7 +441,7 @@ config:
   bind: 0.0.0.0:25565
   proxyProtocol: true
   proxyProtocolTrustedProxies: [198.51.100.1/32, 198.51.100.2/32]  # ingress egress IPs
-  lite: { enabled: true, routes: [ { host: '*', backend: 127.0.0.1:1 } ] }
+  lite: { enabled: true, routes: [ { host: unrouted.invalid, backend: 127.0.0.1:1 } ] }
 api: { enabled: true, bind: 127.0.0.1:8080 }
 ```
 
@@ -489,7 +491,7 @@ Each gateway also needs:
 3. **Clients:** Gate (`GetStatus`, `GetConfig`, `ApplyConfig`) and Cloudflare (zones, records, batch, token verify), with fixtures.
 4. **Pure domain logic** with thorough unit tests:
    - graph validation (cycles, depth, trust coverage, target reachability);
-   - path computation and per-gateway rendering (direct, chained, multi-hop failover, suspended, static and catch-all ordering, shadowing);
+   - path computation and per-gateway rendering (direct, chained, multi-hop failover, suspended, static and imported catch-all ordering, the placeholder, shadowing);
    - the import classifier;
    - the DNS diff (create, conflict, adopt, orphan).
 5. **Reconciler:** topological apply, observe mode, readiness gating, the DNS phase, triggers.
@@ -514,7 +516,7 @@ The prototype (`crates/`, `lab/`, see `PROTOTYPE.md`) ran against Gate v0.83.4, 
 | F1 | `servers.allocation_uuid` references **`server_allocations.uuid`**, not `node_allocations.uuid`. | Every query resolving a server's primary allocation must join `server_allocations` (fixed in `gatectl/src/panel.rs`). |
 | F2 | Gate's Lite ping cache key is `(backend, protocol)` with no hostname. In the lab, `creative` answered with `survival`'s MOTD through the ingress gateways. | Hop routes now use `cachePingTTL: -1s`; only the last hop caches. Worth reporting upstream (the cache key should include the virtual host). |
 | F3 | A `proxyProtocol: true` Gate accepts headerless connections from **any** peer, rejects headers from untrusted peers, and honours trusted ones. | D12 stays as a policy. Proxy-mode gateways must be firewalled to upstream egress IPs, or players can bypass the ingress. |
-| F4 | Gate fails over across `sequential` backends only on dial errors. A next hop that lacks the hostname answers with its catch-all and Gate does not fail over. | Hop backend lists contain only next hops that already carry the hostname. Liveness is decided at the ingress. |
+| F4 | Gate fails over across `sequential` backends only on dial errors. A next hop that lacks the hostname closes the connection and Gate does not fail over. | Hop backend lists contain only next hops that already carry the hostname. Liveness is decided at the ingress. |
 | F5 | An unreachable gateway API made the whole apply refuse ("not probed"). | The last known `detected` and carried hosts are persisted per gateway (`known_hosts`). An unreachable gateway is skipped and its known hosts are used for gating. |
 | F6 | Committing an import with **blocked** rows silently drops those routes, because the panel owns the whole list. | The import refuses to write while blocked rows exist (`--force` overrides, for the demo only). The extension's wizard must do the same. |
 | F7 | Logins to suspended, installing or unknown hostnames just get the connection closed. Gate shows fallback MOTDs on pings only. | This is a UX gap; an upstream feature request could add a disconnect message per route. Status pings do show the reason. |
@@ -671,6 +673,7 @@ On the Tokyo VPS, with the lab panel and the real `whyment.ai` zone:
 | F37 | `flush ruleset` in a host firewall file removes Tailscale's and Docker's tables until they restart. | The template replaces only its own table (`table inet gate; delete table inet gate`). |
 | F38 | Lab only: a reverse SSH tunnel whose client died left a server-side session holding the forwarded ports, so every reconnect failed with "remote port forwarding failed". | `ClientAliveInterval`/`ClientAliveCountMax` on the VPS's sshd. Another reason to carry hops on an overlay (F33). |
 | F39 | Gate rejects a live reload that turns its API on ("unsupported"), as for the trusted proxies (F29): an existing Gate without the API needs one restart before the panel can reach it. | INSTALL.md B1 says to do it in a maintenance window, before putting Caddy in front. |
+| F40 | Gate (v0.83.4 and newer) closes the connection, without a status response or a disconnect message, for a host no Lite route matches (logged as "could not resolve ping"), and refuses an empty route list ("No routes configured"). | D19: no default catch-all; a placeholder route only when a gateway would otherwise have none, and sync adds it when every route is deferred. |
 
 ## 20. Servers that are not Minecraft Java (2026-12-03)
 
@@ -819,7 +822,7 @@ Two outside reviews (GPT 6.1 Sol, then DeepSeek V4.1 Flash, both static and give
 | R7 | Detection routed eggs whose names merely contain a Java product name ("Paperless-ngx", "Forgejo"). | Rule 4 needs a word starting with the name and a Minecraft context (nest or egg name). |
 | R8 | `lan-tls.sh trust-panel panel-client.pem`, as documented, looked for the file inside `lan/`. | File arguments are resolved against the caller's directory. `lab/lan-check.sh` runs the documented command. |
 | R9 | The certificate "fetch" sent an HTTPS GET to the URL with verification off, an SSRF-shaped request. | A bare TLS handshake (rustls, no client certificate, no HTTP); a unit test proves the server receives no bytes. |
-| R10 | Moving a hostname to another edge target is not make-before-break. | Documented as a known limit in the runbook: players with the old CNAME cached hit the old gateways' catch-all for up to the TTL. |
+| R10 | Moving a hostname to another edge target is not make-before-break. | Documented as a known limit in the runbook: players with the old CNAME cached get the connection closed by the old gateways for up to the TTL. |
 | R11 | A server whose panel status was `BACKUP_RESTORE_FAILED` was routed to as if healthy, and a status unknown to this build was read as no status at all (the review named `REINSTALL_FAILED`, which Calagopus 1.2.11 does not have; its enum is the four statuses below). | Any panel status (installing, install failed, restoring a backup, restore failed) sends players to the unreachable backend with the installing MOTD. An unknown status parses as `Unknown`, is treated the same way, and is logged. |
 | R12 | `liteloader` was on the Bedrock list, so a Java LiteLoader egg was excluded as Bedrock. | The Bedrock list names `liteloaderbds` (LiteLoaderBDS, now LeviLamina); a Java LiteLoader egg is classified by its other signals. |
 

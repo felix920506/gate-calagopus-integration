@@ -75,7 +75,7 @@ sleep 3
 hn=$(api GET "$A/hostnames?server=$SKY")
 echo "       skyblock now: $(echo "$hn" | jq -c '.[0]|{routing:.routing,dns_state,dns_error}')"
 check "reported as not routable from its edge target" "$(api GET $A/plan | jq -c '.hostnames[]?|select(.hostname=="skyblock.play.example.com")')" "nroutable"
-check "gw-in-3 no longer sends players to the old node" "$(ping 10.10.0.13:25565 --host skyblock.play.example.com)" "Unknown server address"
+check "gw-in-3 no longer sends players to the old node" "$(ping 10.10.0.13:25565 --host skyblock.play.example.com)" "unexpected end of file"
 check "its DNS record is kept while it is not live" "$(./lab.sh dns)" '"name":"skyblock.play.example.com"'
 EU=$(api GET $A/targets | jq -r '.[]|select(.name=="edge-eu.play.example.com").uuid')
 api PATCH $A/hostnames/$(echo "$hn" | jq -r '.[0].uuid') "{\"target_uuid\":\"$EU\"}" >/dev/null

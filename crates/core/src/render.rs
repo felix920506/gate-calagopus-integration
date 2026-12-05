@@ -15,7 +15,6 @@ pub struct RenderSettings {
     pub offline_motd: String,
     pub suspended_motd: String,
     pub installing_motd: String,
-    pub catch_all_motd: String,
     /// Backend used when a hostname must answer pings but not accept joins.
     pub unreachable_backend: String,
     pub direct_cache_ping_ttl: String,
@@ -34,7 +33,6 @@ impl Default for RenderSettings {
             offline_motd: "§7{server} §8- §coffline".into(),
             suspended_motd: "§7{server} §8- §csuspended".into(),
             installing_motd: "§7{server} §8- §einstalling".into(),
-            catch_all_motd: "§cUnknown server address".into(),
             unreachable_backend: "127.0.0.1:1".into(),
             direct_cache_ping_ttl: "10s".into(),
             chain_cache_ping_ttl: "-1s".into(),
@@ -94,10 +92,26 @@ fn fallback(text: String, version: &str) -> Fallback {
     }
 }
 
-pub fn default_catch_all(settings: &RenderSettings) -> LiteRoute {
-    let mut r = LiteRoute::new("*", settings.unreachable_backend.clone());
-    r.fallback = Some(fallback(settings.catch_all_motd.clone(), "Unknown"));
-    r
+/// Host of the placeholder route. Gate refuses an empty route list, so a
+/// gateway with nothing else to route gets this one route; `.invalid` never
+/// resolves (RFC 2606), so no player sends it.
+pub const PLACEHOLDER_HOST: &str = "unrouted.invalid";
+
+/// The panel renders no catch-all: Gate closes a connection for a host no
+/// route matches without answering, so a scanner learns nothing, while a
+/// `*` route with a MOTD would announce a Minecraft server to any address.
+/// This route only keeps the list valid, and has no fallback either.
+pub fn placeholder_route() -> LiteRoute {
+    LiteRoute::new(PLACEHOLDER_HOST, "127.0.0.1:1")
+}
+
+/// A catch-all the panel or its bootstrap templates used to write. Import
+/// drops it instead of keeping it as the operator's own (see
+/// [`placeholder_route`] for why there is no catch-all any more).
+pub fn is_former_default_catch_all(r: &LiteRoute) -> bool {
+    r.is_catch_all()
+        && r.backend == ["127.0.0.1:1"]
+        && r.fallback.as_ref().and_then(|f| f.motd.as_deref()).is_some_and(|m| m.starts_with("§cUnknown server address"))
 }
 
 pub fn render(topo: &Topology, panel: &PanelSnapshot, settings: &RenderSettings) -> Rendered {
@@ -288,12 +302,13 @@ pub fn render(topo: &Topology, panel: &PanelSnapshot, settings: &RenderSettings)
                 list.push(sr.clone());
             }
         }
-        list.push(
-            topo.catch_all
-                .get(&g.name)
-                .cloned()
-                .unwrap_or_else(|| default_catch_all(settings)),
-        );
+        // only a catch-all the operator kept on import (D19)
+        if let Some(c) = topo.catch_all.get(&g.name) {
+            list.push(c.clone());
+        }
+        if list.is_empty() {
+            list.push(placeholder_route());
+        }
         routes.insert(g.name.clone(), list);
     }
 

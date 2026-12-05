@@ -174,9 +174,10 @@ fn renders_chained_and_direct_routes() {
     assert!(r.routes["gw-in-3"].iter().any(|x| x.host == ["skyblock.play.example.com"] && x.backend == ["10.40.0.101:25565"]));
     assert!(!r.routes["gw-in-1"].iter().any(|x| x.host == ["skyblock.play.example.com"]));
 
-    // every list ends in a catch-all, managed hosts sorted first
+    // no catch-all: Gate drops unknown hosts without answering
     for list in r.routes.values() {
-        assert!(list.last().unwrap().is_catch_all());
+        assert!(!list.is_empty());
+        assert!(!list.iter().any(|x| x.is_catch_all() || x.has_glob()));
     }
     assert_eq!(in1[0].host, vec!["creative.play.example.com"]);
 
@@ -280,6 +281,36 @@ fn import_flags_shadowed_static_and_blocked_rows() {
     assert_eq!(statics.len(), 2); // glob + unknown backend
     assert!(plan.catch_alls.contains_key("gw-in-1"));
     assert!(!plan.is_committable());
+}
+
+#[test]
+fn catch_all_only_when_the_operator_kept_one() {
+    let mut t = topo();
+    t.hostnames.clear();
+    let r = render(&t, &panel(), &RenderSettings::default());
+    // nothing to route: only the placeholder, which no player sends and which has no MOTD
+    for list in r.routes.values() {
+        assert_eq!(list.len(), 1);
+        assert!(list[0].is_placeholder() && list[0].fallback.is_none());
+    }
+    let mut own = LiteRoute::new("*", "10.9.9.9:25565");
+    own.fallback = Some(Default::default());
+    t.catch_all.insert("gw-in-1".into(), own.clone());
+    let r = render(&t, &panel(), &RenderSettings::default());
+    assert_eq!(r.routes["gw-in-1"], vec![own]);
+
+    // import keeps an operator's catch-all, drops the placeholder and the one the panel used to write
+    let mut old = LiteRoute::new("*", "127.0.0.1:1");
+    old.fallback = Some(crate::route::Fallback { motd: Some("§cUnknown server address".into()), ..Default::default() });
+    let p = panel();
+    let a = vec![LiteRoute::new("*", "10.9.9.9:25565")];
+    let b = vec![crate::render::placeholder_route(), old];
+    let live = vec![GatewayRoutes { gateway: "gw-in-1", routes: &a }, GatewayRoutes { gateway: "gw-in-2", routes: &b }];
+    let plan = classify(&t, &p, &live, &|_| vec![]);
+    assert!(plan.catch_alls.contains_key("gw-in-1"));
+    assert!(!plan.catch_alls.contains_key("gw-in-2"));
+    assert!(!plan.statics.contains_key("gw-in-2"));
+    assert!(plan.skipped.iter().all(|s| s.gateway != "gw-in-2"));
 }
 
 #[test]

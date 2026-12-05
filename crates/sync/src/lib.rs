@@ -196,7 +196,7 @@ pub struct GatewayOutcome {
 pub fn hosts(routes: &[LiteRoute]) -> BTreeSet<String> {
     routes
         .iter()
-        .filter(|r| !r.is_catch_all())
+        .filter(|r| !r.is_catch_all() && !r.is_placeholder())
         .flat_map(|r| r.host.iter().map(|h| h.to_ascii_lowercase()))
         .collect()
 }
@@ -325,6 +325,14 @@ pub async fn apply_gateways(
                 }
                 out.held = removed;
             }
+        }
+        // Gate refuses an empty list (every host deferred, nothing kept)
+        if desired.is_empty() {
+            desired.push(gate_routing_core::render::placeholder_route());
+        }
+        // the placeholder only fills an otherwise empty list
+        if desired.len() > 1 {
+            desired.retain(|r| !r.is_placeholder());
         }
         out.desired = desired.clone();
 

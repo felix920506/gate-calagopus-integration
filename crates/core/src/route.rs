@@ -103,6 +103,12 @@ impl LiteRoute {
         r
     }
 
+    /// The route that only keeps a gateway's list non-empty (see
+    /// [`crate::render::placeholder_route`]); it routes no player.
+    pub fn is_placeholder(&self) -> bool {
+        self.host.len() == 1 && self.host[0].eq_ignore_ascii_case(crate::render::PLACEHOLDER_HOST)
+    }
+
     pub fn is_catch_all(&self) -> bool {
         self.host.len() == 1 && self.host[0] == "*"
     }

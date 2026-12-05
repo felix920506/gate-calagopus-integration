@@ -42,8 +42,8 @@ check "survival via gw-in-2"             "$(ping 10.10.0.12:25565 --host surviva
 check "status ping reaches survival"     "$(ping 10.10.0.11:25565 --host survival.play.example.com)" "fra-survival"
 check "creative status is not survival's (hop ping cache off)" "$(ping 10.10.0.11:25565 --host creative.play.example.com)" "fra-creative host=creative.play.example.com"
 check "skyblock direct via gw-in-3"      "$(ping 10.10.0.13:25565 --host skyblock.play.example.com --login)" "ams-skyblock host=skyblock.play.example.com"
-check "unknown host hits catch-all"      "$(ping 10.10.0.11:25565 --host nope.play.example.com)" "Unknown server address"
-check "skyblock not served by EU ingress" "$(ping 10.10.0.11:25565 --host skyblock.play.example.com)" "Unknown server address"
+check "unknown host: closed, no answer"    "$(ping 10.10.0.11:25565 --host nope.play.example.com)" "unexpected end of file"
+check "skyblock not served by EU ingress" "$(ping 10.10.0.11:25565 --host skyblock.play.example.com)" "unexpected end of file"
 check "Forge-style handshake host still matches" "$(ping 10.10.0.11:25565 --host $'survival.play.example.com\0FML3\0' --login)" "fra-survival"
 
 echo "== PROXY protocol on proxy-mode gateways (Gate v0.83.4 behaviour)"
