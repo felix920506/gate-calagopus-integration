@@ -98,6 +98,25 @@ class Splice(unittest.TestCase):
                 ga.splice_routes(text, ROUTES)
 
 
+class CopyRoutes(unittest.TestCase):
+    def test_copy_routes(self):
+        with tempfile.TemporaryDirectory() as d:
+            src, dest = os.path.join(d, "expanded.yml"), os.path.join(d, "short.yml")
+            with open(src, "w") as f:
+                f.write(yaml.safe_dump({"config": {"onlineMode": True, "lite": {"enabled": True, "routes": ROUTES}}}))
+            with open(dest, "w") as f:
+                f.write(TEMPLATE)
+            ga.copy_routes(src, dest)
+            with open(dest) as f:
+                out = f.read()
+            self.assertEqual(routes_of(out), ROUTES)
+            self.assertIn("# keep this comment", out)
+            with open(dest, "w") as f:
+                f.write("config:\n  lite:\n    enabled: true\n")
+            with self.assertRaises(SystemExit):
+                ga.copy_routes(src, dest)
+
+
 class Http(unittest.TestCase):
     TOKEN = "0123456789abcdef0123456789abcdef"
 

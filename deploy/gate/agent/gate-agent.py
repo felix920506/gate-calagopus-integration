@@ -25,6 +25,10 @@ API (JSON):
   PUT /v1/routes   {routes: [...], ifMatch: <version>} replaces
                    config.lite.routes; 409 when the file changed meanwhile
 
+`gate-agent copy-routes SRC DEST` puts SRC's config.lite.routes into DEST,
+in place, and exits: for replacing a config file Gate rewrote in expanded
+form with a short one (see README.md, "Move a gateway from Caddy").
+
 Needs Python 3.10+ and PyYAML. Settings come from the environment:
   GATE_API_TOKEN   required
   GATE_CONFIG      /etc/gate/config.yml
@@ -448,7 +452,29 @@ class Agent:
             h.reply(200, {"version": sha256(out), "changed": changed, "gate_api": bool(self.gate_api)})
 
 
+def copy_routes(src, dest):
+    """`gate-agent copy-routes SRC DEST`: puts SRC's config.lite.routes into
+    DEST, in place, the way the panel's edits do. For moving off a config
+    file that Gate rewrote in expanded form: DEST is the short file."""
+    try:
+        text = read_file(src).decode("utf-8")
+        routes_node(yaml.compose(text, Loader=yaml.SafeLoader))
+        routes = yaml.safe_load(text)["config"]["lite"]["routes"] or []
+        if not isinstance(routes, list):
+            raise Unsupported("config.lite.routes is not a list")
+        out = splice_routes(read_file(dest).decode("utf-8"), routes)
+    except (OSError, UnicodeDecodeError, yaml.YAMLError, Unsupported) as e:
+        sys.exit(f"copy-routes: {e}")
+    write_atomic(dest, out.encode("utf-8"))
+    print(f"{dest}: config.lite.routes now holds the {len(routes)} route(s) from {src}")
+
+
 def main():
+    if len(sys.argv) > 1:
+        if sys.argv[1] == "copy-routes" and len(sys.argv) == 4:
+            return copy_routes(sys.argv[2], sys.argv[3])
+        sys.exit("usage: gate-agent                        run the agent (settings from the environment)\n"
+                 "       gate-agent copy-routes SRC DEST   put SRC's config.lite.routes into DEST, in place")
     s = Settings(os.environ)
     if len(s.token) < 16:
         sys.exit("GATE_API_TOKEN must be set (at least 16 characters; openssl rand -hex 32)")

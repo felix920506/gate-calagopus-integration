@@ -108,7 +108,7 @@ For each existing Gate instance:
 
 ### B2. Put gate-agent next to Gate, without touching Gate
 
-Gate itself keeps running throughout this step. If Gate already runs from a compose file, add the `agent` service from [`deploy/gate/compose.yml`](deploy/gate/compose.yml) next to it, pointing at your Gate's config directory. Otherwise run the kit's compose file with gate-agent alone:
+Gate itself keeps running throughout this step. gate-agent is published as the image `ghcr.io/felix920506/gate-agent` (amd64 and arm64); its guide is [`deploy/gate/agent/README.md`](deploy/gate/agent/README.md#set-it-up-next-to-gate). If Gate already runs from a compose file, add the `agent` service from [`deploy/gate/compose.yml`](deploy/gate/compose.yml) next to it, pointing at your Gate's config directory. Otherwise run the kit's compose file with gate-agent alone:
 
 ```sh
 sudo mkdir -p /opt/gate-agent && sudo cp -r deploy/gate/. /opt/gate-agent/ && cd /opt/gate-agent
@@ -183,7 +183,7 @@ To step back at any point, set the gateway to **Observe**. Its routes stay as th
 
 ### Gateways
 
-Gateways set up with the earlier kit (Caddy in front of Gate's API) keep working after the panel upgrade: the panel detects, per gateway, whether gate-agent or Gate's API answers at the API URL, and uses either. Move each gateway to gate-agent when convenient, without a Gate restart and with no change in the panel: [Moving from the Caddy kit](deploy/gate/README.md#moving-from-the-caddy-kit). Until then:
+Gateways set up with the earlier kit (Caddy in front of Gate's API) keep working after the panel upgrade: the panel detects, per gateway, whether gate-agent or Gate's API answers at the API URL, and uses either. Move each gateway to gate-agent when convenient, without a Gate restart and with no change in the panel: [Move a gateway from Caddy to gate-agent](deploy/gate/agent/README.md#move-a-gateway-from-caddy-to-gate-agent). Until then:
 
 1. **Remove the HTTPS fallback entry points**, once the panel reaches the gateway over the tailnet or the LAN: delete `enabled/public-https.caddy` and `enabled/cloudflare-tunnel.caddy` if present, and close ports 80 and 8443 in the firewall. Restart Caddy (`docker compose up -d --remove-orphans caddy && docker compose restart caddy`; `--remove-orphans` stops cloudflared if it ran), and delete the tunnel and its Access app in the Cloudflare dashboard.
 2. **Gateways → Probe** in the panel should report no error.
@@ -288,7 +288,6 @@ Each gateway host has the kit from [`deploy/gate/`](deploy/gate/) in `/opt/gate`
 ```
 /opt/gate/
 ├── compose.yml              from the kit, unchanged
-├── agent/                   gate-agent.py and its Dockerfile, from the kit
 ├── .env                     yours (chmod 600)
 ├── gate/
 │   └── config.yml           from ingress.yml or inner.yml; gate-agent edits only its lite.routes
@@ -334,8 +333,7 @@ services:
     stop_grace_period: 30s
 
   agent:                                            # the only way the panel changes routes
-    build: ./agent
-    image: gate-agent:local
+    image: ghcr.io/felix920506/gate-agent:latest
     network_mode: host
     env_file: .env
     volumes:
@@ -501,7 +499,7 @@ api:
 
 ### Existing Gate: adding gate-agent next to it
 
-For [path B](#b-add-to-an-existing-setup): if Gate already runs from its own compose file, add gate-agent to it rather than starting a second Gate. Gate keeps running; only the new service starts. Copy `deploy/gate/agent/` next to the compose file first.
+For [path B](#b-add-to-an-existing-setup): if Gate already runs from its own compose file, add gate-agent to it rather than starting a second Gate. Gate keeps running; only the new service starts.
 
 ```yaml
 services:
@@ -513,8 +511,7 @@ services:
     restart: unless-stopped
 
   agent:                                            # added
-    build: ./agent                                  # copied from deploy/gate/agent
-    image: gate-agent:local
+    image: ghcr.io/felix920506/gate-agent:latest
     network_mode: host                              # reads Gate's API on 127.0.0.1:8080
     env_file: .env                                  # GATE_API_TOKEN; LAN_LISTEN and LAN_PANEL_IPS for the LAN
     volumes:

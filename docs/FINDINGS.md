@@ -361,3 +361,14 @@ Two problems with the earlier gateway kit, from operating it:
 - `gate-client` unit tests: detection both ways, an apply that waits for Gate's reload, a file Gate rejected, Gate down behind the agent.
 - `lab/ext-e2e.sh` (158 checks) and `lab/lan-check.sh` (31): gw-in-1 and the LAN kit run gate-agent, the other four lab gateways Gate's API, in the same passes. Covered: detection both ways, the token and source checks, the routes written with the operator's comments kept and no defaults expanded, Gate's config mounted read-only, LAN mutual TLS with both certificate rotations picked up without restarts, and players routed through two hops.
 
+
+### Migrating a gateway whose file Gate rewrote (2026-12-06)
+
+Measured on Gate v0.83.4, starting from a short Lite config with the API on:
+
+- After `ApplyConfig{persist: true}`, Gate's own file watcher rejects the file Gate just wrote (`config reload rejected {"reason": "unsupported"}`). Trying the expanded keys one at a time, the trigger is `config.status.motd`: the default MOTD, written out, counts as a change to a setting that needs a restart. The timeouts, quotas, `connect`, `healthService` and the rest reload fine. (`connectionTimeout: 1388h53m20s` and the other large durations are how Gate prints its defaults, in `GetConfig` too; a Gate started from the rewritten file runs the same values.)
+- Gate logs the rejection once. Later rejected reloads of the same file, including gate-agent's edits of it, aren't logged, and the running routes stay as they were.
+- So with the panel's persist setting on (the default), an old-kit gateway that hasn't restarted since its last apply would reject every gate-agent edit. Two ways out, both tested: restart Gate once (it then runs from the rewritten file and reloads edits of it), or replace the file with a short one holding the current routes. Gate reloads the short file at once when its other settings match the ones it started with.
+- `gate-agent copy-routes SRC DEST` (new) does the second: it puts SRC's `config.lite.routes` into DEST with the same splice and checks as the panel's edits. The migration guide (`deploy/gate/agent/README.md`, step 2) decides between the two from Gate's log since its last start.
+
+The agent is now published as a multi-arch image (`ghcr.io/felix920506/gate-agent`, amd64 and arm64; `.github/workflows/gate-agent.yml`), and the kit's `compose.yml` pulls it instead of building `agent/` on the host.

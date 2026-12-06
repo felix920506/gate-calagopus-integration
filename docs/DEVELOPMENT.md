@@ -50,6 +50,8 @@ All builds run in Docker, so no local Rust or Node toolchain is needed.
 
 Create the release in GitHub's web interface with a new tag such as `v1.2.0` (or `v1.2`, which becomes 1.2.0). The tag is the version: nothing in the repository needs bumping. Publishing the release runs CI on the tagged commit, which stamps that version into the package and attaches `dev_felix920506_gaterouting-1.2.0.c7s.zip` (the version in the name) and its `.sha256` to the release once the x64 and Arm64 builds pass (a few minutes). A tag that isn't a version fails at once and attaches nothing. To attach to a release that already exists, run the **Extension** workflow by hand (Actions → Extension → Run workflow) with its tag. Local builds are versioned `0.0.0-dev`, named without a version; `scripts/package-extension.py --version v1.2` stamps one and puts it in the name.
 
+The gate-agent image is published by the **gate-agent image** workflow (`.github/workflows/gate-agent.yml`) to `ghcr.io/felix920506/gate-agent`, for amd64 and arm64, after its unit tests pass inside the built image on both architectures. Every push to `main` publishes `:latest-dev` and `:dev-<short commit>`. Pushing a `v*` tag, which creating a release does, publishes `:<tag>` (for example `:v0.3.2`) and moves `:latest`; a tag with a `-` (a prerelease) gets only its own tag. For a tag whose run is missing, run the workflow by hand with that tag. The first publish creates the package as private: make it public once under the package's settings on GitHub, or gateways can't pull it without logging in.
+
 ## Lab
 
 The panel is at http://127.0.0.1:18000. `ext-e2e.sh` creates the admin `labadmin` / `lab-admin-password`. Each script resets the lab first: the seed empties the extension's tables and settings.

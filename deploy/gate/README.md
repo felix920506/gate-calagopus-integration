@@ -10,6 +10,7 @@ the panel can manage, including how the panel authenticates on each channel.
   restarting it, as in [INSTALL.md B2](../../INSTALL.md#b2-put-gate-agent-next-to-gate-without-touching-gate),
   then come back here for the channel and its checks.
 - A gateway still on the older Caddy kit: [Moving from the Caddy kit](#moving-from-the-caddy-kit).
+- gate-agent's image, settings and tags: [`agent/README.md`](agent/README.md).
 - Rollout order, safety nets and rollback: the [runbook](../README.md).
 
 ## Contents
@@ -50,7 +51,7 @@ Gate mounts its config directory read-only.
 | File | What it is |
 |---|---|
 | `compose.yml` | Gate and gate-agent, both on host networking |
-| `agent/` | gate-agent: `gate-agent.py` (Python 3.10+, PyYAML) and its `Dockerfile` |
+| `agent/` | gate-agent's source (`gate-agent.py`, `Dockerfile`) and [its guide](agent/README.md). `compose.yml` uses the published image `ghcr.io/felix920506/gate-agent`, so the host doesn't need this directory. |
 | `ingress.yml`, `inner.yml` | Gate config templates; one becomes `gate/config.yml` |
 | `env.example` | Copied to `.env`: the API token and the channel settings |
 | `lan-tls.sh` | Certificates for the LAN channel, written to `lan/` |
@@ -229,7 +230,7 @@ keep it across reboots, include it from `/etc/nftables.conf`.
 ## 6. Start and verify
 
 ```sh
-docker compose up -d               # builds the gate-agent image the first time
+docker compose up -d               # pulls Gate and gate-agent the first time
 docker compose logs gate | grep -E 'lite mode|auto config reload'
 docker compose logs agent          # the channels it listens on, and the file it edits
 ss -ltnp | grep -E ':(8080|8444|8446)\b'
@@ -284,13 +285,12 @@ until you switch it to managed (see [INSTALL.md](../../INSTALL.md)).
 
 ## Updating
 
-`compose.yml` uses the `latest` tag of Gate, and builds gate-agent on Alpine's
-Python. Docker doesn't fetch a newer image by itself: a gateway keeps the
-version it pulled until you pull again.
+`compose.yml` uses the `latest` tag of Gate and of gate-agent. Docker doesn't
+fetch a newer image by itself: a gateway keeps the version it pulled until
+you pull again.
 
 ```sh
-cp <new kit>/agent/* agent/        # when the kit has a new gate-agent
-docker compose build --pull agent && docker compose up -d agent
+docker compose pull agent && docker compose up -d agent
 ```
 
 That updates gate-agent without touching players. Updating Gate recreates its
@@ -325,49 +325,12 @@ and no error. To go back, set a version tag (for example
 
 ## Moving from the Caddy kit
 
-Earlier builds of this kit put Caddy in front of Gate's API, and the panel
-changed routes through Gate's `ApplyConfig`, which rewrote `config.yml` in
-expanded form. The panel still supports such gateways, and tells the two
-apart by itself: it asks `GET /v1/status` first, which only gate-agent
-answers. So a gateway moves over by swapping Caddy for gate-agent behind the
-same URL and token, with nothing to change in the panel and no Gate restart:
-
-1. **Tidy the config file (optional).** Gate's rewrites expanded it with
-   every default. gate-agent edits it as it is, so you can keep it. To get a
-   short file back, write the settings you actually use into a new
-   `gate/config.yml` (start from `ingress.yml` or `inner.yml`) and copy the
-   current `lite.routes` list into it; check with **Gateways → Diff** that
-   nothing else changed. Gate reloads it on save; settings that need a
-   restart (the bind address, the trusted proxies, the API) must stay as they
-   are until the next restart.
-2. **Copy the new kit files** next to your `.env`, `gate/` and `lan/`,
-   keeping the old compose file for a way back:
-
-   ```sh
-   cd /opt/gate && cp compose.yml compose.caddy.yml
-   cp -r <new kit>/{agent,compose.yml,env.example,lan-tls.sh} /opt/gate/
-   ```
-
-3. **Port the LAN setting.** If `enabled/lan-https.caddy` exists, add
-   `LAN_LISTEN=0.0.0.0:8446` to `.env` (`LAN_PANEL_IPS` is already there).
-   The certificates in `lan/` are used as they are.
-4. **Swap Caddy for gate-agent.** `--remove-orphans` stops Caddy, which is no
-   longer in `compose.yml`; Gate isn't recreated unless its service changed:
-
-   ```sh
-   docker compose up -d --remove-orphans agent
-   docker volume rm gate_caddy-data gate_caddy-config 2>/dev/null   # Caddy's state, no longer used
-   rm -f Caddyfile lan-https.caddy && rm -rf enabled
-   ```
-
-   The kit's `compose.yml` mounts Gate's config read-only; that takes effect
-   when Gate is next recreated (`docker compose up -d gate`, which drops its
-   players), so do it in your next maintenance window.
-5. **Probe** the gateway in the panel. The Gateways tab shows
-   "gate-agent (edits config.yml)" under the URL.
-
-To go back before step 4's `rm`, run `docker compose -f compose.caddy.yml up -d
---remove-orphans caddy`; the panel switches back to Gate's API by itself.
+Gateways set up with builds before v0.3 run Caddy in front of Gate's API. The
+panel still manages them, and tells the two kinds apart by itself. To move
+one to gate-agent, behind the same URL and token and without restarting Gate,
+follow [Move a gateway from Caddy to gate-agent](agent/README.md#move-a-gateway-from-caddy-to-gate-agent).
+Do its step 2 first: a config file that Gate rewrote must be replaced with a
+short one before gate-agent can edit it.
 
 ## Troubleshooting
 

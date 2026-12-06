@@ -18,8 +18,9 @@ services:
     stop_grace_period: 30s
 
   agent:
-    build: ./agent
-    image: gate-agent:local
+    # Built from agent/ by this repository's CI (amd64 and arm64). To build it
+    # yourself instead, replace this line with `build: ./agent`.
+    image: ghcr.io/felix920506/gate-agent:latest
     network_mode: host
     env_file: .env
     volumes:
