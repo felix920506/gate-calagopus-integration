@@ -12,28 +12,20 @@
 #   lan-tls.sh untrust-panel FINGERPRINT
 #   lan-tls.sh renew ADDRESS...       stage a new gateway certificate; add it in
 #                                     the panel, then: lan-tls.sh activate
-#   lan-tls.sh activate               switch Caddy to the staged certificate
+#   lan-tls.sh activate               switch to the staged certificate
 #   lan-tls.sh show                   fingerprints on both sides
 #
-# Each change reloads Caddy when it is running. Certificates are ECDSA P-256,
-# valid 10 years; fingerprints are SHA-256, as the panel shows them.
+# gate-agent picks each change up on its next connection, without a restart.
+# Certificates are ECDSA P-256, valid 10 years; fingerprints are SHA-256, as
+# the panel shows them.
 set -euo pipefail
 # file arguments are relative to where the script was run, not to lan/
 abs() { case "$1" in -|/*) echo "$1" ;; *) echo "$PWD/$1" ;; esac; }
 [ "${1:-}" = trust-panel ] && [ $# -ge 2 ] && set -- "$1" "$(abs "$2")" "${@:3}"
 D=${LAN_TLS_DIR:-$PWD/lan}
 mkdir -p "$D"; cd "$D"; D=$PWD
-usage() { sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+usage() { sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 fp() { openssl x509 -noout -fingerprint -sha256 -in "$1" | sed 's/^.*=//'; }
-
-reload() {
-  # compose directory = parent of lan/ unless LAN_TLS_DIR points elsewhere
-  local dir; dir=$(dirname "$D")
-  if [ -f "$dir/compose.yml" ] && (cd "$dir" && docker compose ps --status running caddy 2>/dev/null | grep -q caddy); then
-    (cd "$dir" && docker compose exec -T caddy caddy reload --force --config /etc/caddy/Caddyfile >/dev/null) &&
-      echo "caddy reloaded" || echo "caddy reload failed; check: docker compose logs caddy" >&2
-  fi
-}
 
 # ADDRESS... -> subjectAltName value
 sans() {
@@ -68,7 +60,7 @@ EOF
   (umask 077; openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 3653 \
     -config "$cfg" -keyout "$key" -out "$crt" 2>/dev/null)
   chmod 644 "$crt"
-  # Caddy runs as root in its image; keep the key private on the host
+  # gate-agent runs as root in its image; keep the key private on the host
   chmod 600 "$key"
 }
 
@@ -109,7 +101,6 @@ case "$CMD" in
       cat "$c" >> panel-clients.pem; echo "trusted panel certificate $f"
     done
     chmod 644 panel-clients.pem
-    reload
     ;;
   untrust-panel)
     [ $# -eq 1 ] || usage
@@ -123,7 +114,6 @@ case "$CMD" in
     [ $found = 1 ] || { echo "no trusted panel certificate has fingerprint $want"; exit 1; }
     [ -s "$tmp/out.pem" ] || echo "warning: no panel certificate is trusted now; the LAN channel refuses every client" >&2
     cat "$tmp/out.pem" > panel-clients.pem; echo "removed $want"
-    reload
     ;;
   renew)
     new_cert gateway.next.crt gateway.next.key "$@"
@@ -138,7 +128,6 @@ case "$CMD" in
     mv gateway.next.crt gateway.crt; mv gateway.next.key gateway.key
     show_gateway gateway.crt
     echo "the previous certificate is kept as lan/gateway.old.crt; remove it from the panel once it syncs"
-    reload
     ;;
   show)
     if [ -f gateway.crt ]; then show_gateway gateway.crt; else echo "no gateway certificate yet (lan-tls.sh init)"; fi

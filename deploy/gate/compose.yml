@@ -1,8 +1,10 @@
-# One gateway host: Gate (Lite mode) and Caddy in front of Gate's API.
-# Tailscale runs on the host itself (not in a container), so Caddy sees the
-# tailnet interface. On a private LAN, lan-https.caddy replaces the tailnet
-# (lan-tls.sh writes ./lan). Copy this directory to the host, pick ingress.yml or
-# inner.yml as gate/config.yml, fill in .env (see env.example), then
+# One gateway host: Gate (Lite mode) and gate-agent, which edits
+# config.lite.routes in gate/config.yml when the panel asks it to. Gate's
+# auto config reload picks the change up; nothing else in the file changes.
+# Tailscale runs on the host itself (not in a container). On a private LAN,
+# the agent's mutual-TLS channel replaces the tailnet (lan-tls.sh writes
+# ./lan). Copy this directory to the host, pick ingress.yml or inner.yml as
+# gate/config.yml, fill in .env (see env.example), then
 #   docker compose up -d
 services:
   gate:
@@ -10,24 +12,17 @@ services:
     image: ghcr.io/minekube/gate:latest
     network_mode: host
     command: ["--config", "/etc/gate/config.yml"]
-    # Writable: the panel's applies are persisted here (the file is rewritten
-    # in expanded form; keep your template elsewhere). Auto-reload stays on.
-    volumes: ["./gate:/etc/gate"]
+    # Read-only: only gate-agent writes the file. Auto-reload stays on.
+    volumes: ["./gate:/etc/gate:ro"]
     restart: unless-stopped
     stop_grace_period: 30s
 
-  caddy:
-    image: caddy:latest
+  agent:
+    build: ./agent
+    image: gate-agent:local
     network_mode: host
     env_file: .env
     volumes:
-      - ./Caddyfile:/etc/caddy/Caddyfile:ro
-      - ./enabled:/etc/caddy/enabled:ro
-      - ./lan:/etc/caddy/lan:ro
-      - caddy-data:/data
-      - caddy-config:/config
+      - ./gate:/etc/gate
+      - ./lan:/etc/gate-agent/lan:ro
     restart: unless-stopped
-
-volumes:
-  caddy-data:
-  caddy-config:

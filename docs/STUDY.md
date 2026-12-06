@@ -21,11 +21,12 @@
 | D12 | **Each gateway accepts either only direct connections or only PROXY-protocol connections**, never both. Its *inbound mode* is `direct` or `proxy`. |
 | D13 | Imported hostnames that use **A/AAAA records are converted to a CNAME** to their edge target. |
 | D14 | **Gateways may only forward to `proxy`-mode gateways.** A link into a `direct` gateway is rejected, because every player would then appear to come from the upstream gateway's IP. So `direct` gateways are ingress-only and `proxy` gateways are inner-only, and every gateway-to-gateway hop carries the client IP in a PROXY header. |
-| D15 | **Control channels:** the panel reaches each gateway's API over a **tailnet** (Tailscale or Headscale), or a LAN (D17). Gate's API always sits behind Caddy on the gateway, which checks a bearer token on every channel. See [FINDINGS §19](FINDINGS.md). *The HTTPS fallback (a Cloudflare Tunnel behind Access, or a public port) was built and later removed to narrow the scope ([FINDINGS §24](FINDINGS.md)).* |
+| D15 | **Control channels:** the panel reaches each gateway's API over a **tailnet** (Tailscale or Headscale), or a LAN (D17). On the gateway, gate-agent (D20) is the only way in, and checks a bearer token on every channel. See [FINDINGS §19](FINDINGS.md) and [§25](FINDINGS.md). *The HTTPS fallback (a Cloudflare Tunnel behind Access, or a public port) was built and later removed to narrow the scope ([FINDINGS §24](FINDINGS.md)).* |
 | D16 | **Only Minecraft Java servers get hostnames.** Each egg is classified automatically from what the panel stores about it, and admins can override the result per egg and per server. Excluded servers are not queued, never get a generated hostname, and cannot be assigned one. Hostnames they already have are flagged; they keep routing while the exclusion comes from detection alone, and stop routing (records kept) once an admin excludes the server or its egg ([FINDINGS §23](FINDINGS.md)). See [FINDINGS §20](FINDINGS.md). |
-| D17 | **LAN control channel:** when the panel and a gateway share a private network, the primary channel may be HTTPS on the LAN with **self-signed certificates and no CA**. The panel pins the gateway's certificate(s), and the gateway's Caddy accepts only the panel's client certificate(s) (mutual TLS). Each trust list holds several certificates, so either side rotates without an outage. See [FINDINGS §21](FINDINGS.md). |
-| D18 | *Superseded ([FINDINGS §24](FINDINGS.md)): fallbacks could be switched off panel-wide per kind and per gateway; the fallbacks themselves are gone.* On the gateway, the optional LAN entry point is a file in `enabled/`. |
+| D17 | **LAN control channel:** when the panel and a gateway share a private network, the primary channel may be HTTPS on the LAN with **self-signed certificates and no CA**. The panel pins the gateway's certificate(s), and the gateway's gate-agent accepts only the panel's client certificate(s) (mutual TLS). Each trust list holds several certificates, so either side rotates without an outage. See [FINDINGS §21](FINDINGS.md). |
+| D18 | *Superseded ([FINDINGS §24](FINDINGS.md)): fallbacks could be switched off panel-wide per kind and per gateway; the fallbacks themselves are gone.* On the gateway, the LAN channel is off until `LAN_LISTEN` is set. |
 | D19 | **No catch-all by default.** A `host: "*"` route with a MOTD answers any address, telling every scanner there is a Minecraft server. Without one, Gate closes the connection for an unknown host without answering. The panel keeps only a catch-all the operator imported; a gateway with nothing to route gets the placeholder `unrouted.invalid` (Gate refuses an empty list). See §5.3. |
+| D20 | **gate-agent changes the routes, not Gate's API.** A small Python daemon next to Gate replaces `config.lite.routes` in Gate's config file in place, keeping every other line and comment, and Gate's auto reload loads it. It reads Gate's API on loopback only, to report Gate's version and confirm the reload. It replaces the Caddy front and `ApplyConfig{persist}`, which rewrote the file in expanded form without comments and brought a general-purpose web server (ports, admin endpoint) onto hosts that often run other proxies. The panel still reaches gateways on the earlier kit through Gate's API, detected per gateway. See [FINDINGS §25](FINDINGS.md). |
 
 ## 1. Scope
 
@@ -83,14 +84,15 @@
 | A route with `proxyProtocol: true` sends a PROXY v2 header carrying the client address the gateway saw. | Client IPs survive a chain. | `lite/forward.go:349-354` |
 | An inbound `config.proxyProtocol: true` honours a header only from `proxyProtocolTrustedProxies` (default: private and loopback ranges). | **Design rule (D12): a gateway is either all-PROXY or all-direct.** Measured on v0.83.4 ([FINDINGS §15](FINDINGS.md)): a `proxyProtocol: true` instance *also* accepts headerless connections from anyone, so D12 is a policy the panel enforces, and `proxy` gateways **must** be firewalled to their upstreams. Inbound mode and trust are *restart-required* bootstrap config: the operator sets them, and the panel **reads and validates** them through `GetConfig`. | `proxy/proxy_protocol.go:55-75`, `proxy.go:783` |
 | **Only `config.lite.routes` can change live.** | The panel patches only routes, per gateway. | `pkg/gate/gate.go:167-281` |
-| `GetConfig` → `{payload (YAML), version}`. `ApplyConfig{mergePatch, ifMatch (required), persist}`. | Per-gateway drift detection and optimistic concurrency, and the panel can import the current routes. | `gate_service.proto`, `api_handlers.go:93-146` |
+| `GetConfig` → `{payload (YAML), version}`. `ApplyConfig{mergePatch, ifMatch (required), persist}`. | Per-gateway drift detection, and the panel can import the current routes. gate-agent (D20) uses `GetConfig` to confirm a reload; only gateways on the earlier kit are changed through `ApplyConfig`. | `gate_service.proto`, `api_handlers.go:93-146` |
 | `GetStatus` → `{version, mode, lite{connections, routes}}`. | Registering a gateway can check `mode == LITE`. | `gate_service.proto` |
 | A full `config` payload is decoded without defaults, and RFC 7396 replaces arrays. | Always use `mergePatch`. The panel owns the **whole** route list of a *managed* gateway. | `api_handlers.go:148` |
 | An empty `routes` list is invalid. A host no route matches gets its connection closed with no answer (status and login alike; F40). | No catch-all by default (D19). A gateway with nothing to route gets one placeholder route, `unrouted.invalid` → `127.0.0.1:1` with no fallback. | `lite/config/config.go:110` |
 | **The Lite ping cache is keyed by `(backend address, protocol)`, not by virtual host.** | On a gateway-to-gateway hop, every hostname forwarded to the same next hops would share one cached MOTD. Hop routes use `cachePingTTL: -1s` (disabled); only the last hop caches ([FINDINGS §15](FINDINGS.md)). | `lite/forward.go:502-506, 602` |
 | Lite dials each backend with the global `connectionTimeout` (default 5 s) and falls through `sequential` backends on dial errors only. A backend that answers (even by closing the connection for an unknown host) is final. | A hop list may only contain next hops that already carry the hostname (§8). Ingress gateways should lower `connectionTimeout`. | `session_client_handshake.go:130`, `lite/forward.go:322` |
-| `persist: true` rewrites the gateway's `config.yml` with the **full effective config** (all defaults expanded, comments lost). | Operators should treat the file as machine-written and keep their bootstrap source elsewhere. | `api_handlers.go` persistConfig |
-| **The API has no auth or TLS.** | Every gateway runs the API on loopback behind Caddy with TLS and a bearer token (§9). | `internal/api/server.go:34-40` |
+| `persist: true` rewrites the gateway's `config.yml` with the **full effective config** (all defaults expanded, comments lost). | Reason for D20: gate-agent edits the routes in the file instead, and Gate mounts it read-only. | `api_handlers.go` persistConfig |
+| With auto reload on, Gate reloads its config file when it changes, also when it is replaced by a rename. A file that fails to parse, or that changes a restart-required setting, is rejected as a whole (`config reload rejected`) and Gate keeps what it runs. | gate-agent writes atomically (temporary file + rename), and the panel confirms through `GetConfig` that Gate runs the new routes ([FINDINGS §25](FINDINGS.md)). | `reload/watch.go` |
+| **The API has no auth or TLS.** | Every gateway runs the API on loopback only; the panel reaches gate-agent, with a bearer token (§9). | `internal/api/server.go:34-40` |
 
 ## 4. Setup modes (D10)
 
@@ -394,7 +396,7 @@ loop on interval or kick:
           ready = next hops n with h ∈ carried[n]
           if ready is empty: defer h (keep g's existing route for h, if any)
           else backend = ready hops only            // a hop without h closes the connection; Gate won't fail over
-      apply(g, desired[g])                            // GetConfig → compare → ApplyConfig{mergePatch, ifMatch, persist}
+      apply(g, desired[g])                            // read config → compare → gate-agent PUT /v1/routes{ifMatch} and wait for Gate's reload (or ApplyConfig on the earlier kit)
       carried[g] = hosts in desired[g] (or live hosts on error)
   live(h) = every ingress gateway of h's target is managed and carries h
   dns_phase(): ensure CNAME only for hostnames with live(h); delete orphans
@@ -446,15 +448,15 @@ api: { enabled: true, bind: 127.0.0.1:8080 }
 ```
 
 Each gateway also needs:
-- Caddy in front of the API with a bearer token on every channel (D15, [FINDINGS §19](FINDINGS.md)): `:8444` for the tailnet, and `:8446` with mutual TLS for a LAN (D17). The token is stored per gateway.
+- gate-agent (D20) with a bearer token on every channel (D15, [FINDINGS §19](FINDINGS.md)): `:8444` for the tailnet, and `:8446` with mutual TLS for a LAN (D17). The token is stored per gateway.
 - A firewall on its Minecraft port. A `proxy`-mode gateway should accept connections **only** from its upstreams' egress IPs; players can't use it directly anyway (D12).
-- Gate running with auto-reload on, which `persist` requires.
+- Gate running with auto-reload on: gate-agent only edits the file.
 
 **Cloudflare token:** a custom token with `Zone → DNS → Edit` and `Zone → Zone → Read`, limited to the zones the panel manages. Records are always `proxied: false`, because Cloudflare's proxy doesn't carry raw Minecraft TCP without Spectrum.
 
 ## 10. Security
 
-1. **Gateway APIs:** loopback only, reached through Caddy with a per-gateway bearer token, over the tailnet or an authenticated HTTPS fallback ([FINDINGS §19](FINDINGS.md)). Tokens and Access secrets are stored encrypted.
+1. **Gateway APIs:** Gate's API is loopback only. The panel reaches gate-agent with a per-gateway bearer token, over the tailnet or a LAN with mutual TLS ([FINDINGS §19](FINDINGS.md), [§25](FINDINGS.md)), and gate-agent can change nothing but `lite.routes`. Tokens are stored encrypted.
 2. **Switching a gateway to managed** requires an explicit admin confirmation of the exact diff (by hash), so the panel can't wipe an unmanaged gateway by mistake.
 3. **Backends:** come only from server allocations or registered gateways' `upstream_address`, never from free text. Static routes are admin-only and are shown verbatim in the diff.
 4. **Chain trust:** links are only allowed into `proxy` gateways (D14), and only when the target gateway's trusted proxies cover every upstream's egress IPs. `proxy` gateways are firewalled to those IPs, so no other host in a trusted (private) range can inject headers.
@@ -470,7 +472,7 @@ Each gateway also needs:
 | Ingress gateway down | DNS round-robin across the target's A records still includes it. Health-based DNS is the operator's concern (D8). |
 | Gateway API unreachable | It keeps its last routes; the next pass applies again once it answers. |
 | Gateway API unreachable on every channel | That gateway keeps its last routes. New hostnames that need it stay *pending sync* with no DNS record. Other hostnames are unaffected. |
-| Gateway restarted | Routes reload from its persisted file. A version mismatch makes the panel re-apply. |
+| Gateway restarted | Routes reload from its config file. A version mismatch makes the panel re-apply. |
 | Operator edits a managed gateway's config by hand | Route edits are overwritten. Restart-required edits surface as errors, and `detected` is refreshed so changed trust settings get re-validated. |
 | Cloudflare unavailable | Gate routing continues. Records show `dns_state = error` and retry. |
 

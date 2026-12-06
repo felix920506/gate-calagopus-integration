@@ -1,6 +1,17 @@
-//! Talks to Gate's API using the Connect protocol's JSON encoding
-//! (`POST /minekube.gate.v1.GateService/<Rpc>`, `application/json`).
-//! No protobuf toolchain is needed.
+//! Talks to a gateway in one of two ways, detected per gateway:
+//!
+//! - **gate-agent** (`deploy/gate/agent`): a small daemon next to Gate that
+//!   edits `config.lite.routes` in Gate's config file in place; Gate's auto
+//!   reload picks the change up. `GET /v1/status`, `GET /v1/config`,
+//!   `PUT /v1/routes`.
+//! - **Gate's API** behind an authenticating front (the earlier Caddy kit),
+//!   using the Connect protocol's JSON encoding
+//!   (`POST /minekube.gate.v1.GateService/<Rpc>`). No protobuf toolchain is
+//!   needed.
+//!
+//! The client asks `GET /v1/status` first: the agent answers it, and Gate's
+//! API answers 404, so a gateway moves from one to the other by swapping the
+//! daemon behind the same URL and token.
 //!
 //! A gateway's API is reached over a tailnet (Tailscale or Headscale), or on
 //! a private LAN with self-signed TLS (D17, see [`tls`]): the panel trusts
@@ -8,12 +19,37 @@
 
 pub mod tls;
 
-use gate_routing_core::route::LiteRoute;
+use gate_routing_core::gateconfig::parse_gate_config;
+use gate_routing_core::route::{routes_equivalent, LiteRoute};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use thiserror::Error;
 
 const SERVICE: &str = "minekube.gate.v1.GateService";
+/// What `GET /v1/status` names itself on a gate-agent.
+const AGENT: &str = "gate-agent";
+/// How long an apply through the agent waits for Gate to load the new routes.
+const RELOAD_WAIT: Duration = Duration::from_secs(10);
+
+/// How the panel changes a gateway's routes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ApiKind {
+    /// gate-agent edits Gate's config file in place.
+    Agent,
+    /// Gate's own API (`ApplyConfig`), behind an authenticating front.
+    GateApi,
+}
+
+impl ApiKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ApiKind::Agent => "agent",
+            ApiKind::GateApi => "gate-api",
+        }
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum GateError {
@@ -39,6 +75,13 @@ pub enum GateError {
     RestartRequired(String),
     #[error("invalid argument: {0}")]
     InvalidArgument(String),
+    /// gate-agent cannot edit the config file safely (layout, YAML); nothing
+    /// was written.
+    #[error("gate-agent cannot edit Gate's config file: {0}")]
+    ConfigFile(String),
+    /// gate-agent wrote the file, but Gate is not running the new routes.
+    #[error("gate-agent wrote the routes to Gate's config file, but Gate did not load them within {0} s; Gate may have rejected the file (`docker compose logs gate`, look for `config reload rejected`)")]
+    NotLoaded(u64),
     #[error("{code}: {message}")]
     Rpc { code: String, message: String },
     #[error("unexpected response (HTTP {status}): {body}")]
@@ -65,12 +108,16 @@ struct ConnectError {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Status {
+    /// Gate's version; empty when gate-agent does not ask Gate (`GATE_API=`).
     #[serde(default)]
     pub version: String,
     #[serde(default)]
     pub mode: String,
     #[serde(default)]
     pub lite: Option<LiteStats>,
+    /// Which way the gateway was reached.
+    #[serde(skip)]
+    pub api: Option<ApiKind>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -84,10 +131,42 @@ pub struct LiteStats {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct ConfigSnapshot {
-    /// Full effective config as YAML.
+    /// The config Gate runs, as YAML. Through gate-agent without access to
+    /// Gate's API, the config file instead.
     pub payload: String,
-    /// sha256 of the effective config; pass back as `if_match`.
+    /// Pass back as `if_match`: the sha256 of Gate's effective config, or
+    /// through gate-agent, of the config file.
     pub version: String,
+    /// Problems worth showing (e.g. the file and what Gate runs differ).
+    #[serde(skip)]
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AgentStatus {
+    #[serde(default)]
+    agent: String,
+    #[serde(default)]
+    gate: Option<Status>,
+    #[serde(default)]
+    gate_error: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AgentConfig {
+    payload: String,
+    version: String,
+    #[serde(default)]
+    effective: Option<String>,
+    #[serde(default)]
+    gate_error: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AgentPut {
+    version: String,
+    #[serde(default)]
+    gate_api: bool,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -104,6 +183,13 @@ struct ApplyRequest<'a> {
     merge_patch: String,
     if_match: &'a str,
     persist: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AgentPutRequest<'a> {
+    routes: &'a [LiteRoute],
+    if_match: &'a str,
 }
 
 /// The full error chain: reqwest's own message rarely says what failed.
@@ -219,6 +305,15 @@ pub struct GateClient {
     endpoint: Endpoint,
     token: Option<String>,
     http: reqwest::Client,
+    /// Detected on the first call; shared by clones.
+    kind: Arc<OnceLock<ApiKind>>,
+}
+
+/// A raw HTTP answer.
+struct Answer {
+    status: u16,
+    location: Option<String>,
+    body: String,
 }
 
 impl GateClient {
@@ -229,26 +324,32 @@ impl GateClient {
 
     pub fn with_endpoint(endpoint: Endpoint, token: Option<String>) -> Result<Self, GateError> {
         let http = builder().build()?;
-        Ok(Self { endpoint, token, http })
+        Ok(Self { endpoint, token, http, kind: Arc::default() })
     }
 
-    async fn call<Req: Serialize, Resp: DeserializeOwned>(&self, rpc: &str, req: &Req) -> Result<Resp, GateError> {
+    /// Which way this gateway is reached, once a call has found out.
+    pub fn api_kind(&self) -> Option<ApiKind> {
+        self.kind.get().copied()
+    }
+
+    async fn send(&self, method: reqwest::Method, path: &str, body: Option<String>) -> Result<Answer, GateError> {
         let ep = &self.endpoint;
-        let mut rb = ep
-            .http
-            .as_ref()
-            .unwrap_or(&self.http)
-            .post(format!("{}/{SERVICE}/{rpc}", ep.base))
-            .header("Content-Type", "application/json")
-            .header("Connect-Protocol-Version", "1")
-            .json(req);
+        let mut rb = ep.http.as_ref().unwrap_or(&self.http).request(method, format!("{}{path}", ep.base));
+        if let Some(b) = body {
+            rb = rb.header("Content-Type", "application/json").header("Connect-Protocol-Version", "1").body(b);
+        }
         if let Some(t) = &self.token {
             rb = rb.bearer_auth(t);
         }
         let resp = rb.send().await?;
         let status = resp.status().as_u16();
         let location = resp.headers().get(reqwest::header::LOCATION).and_then(|v| v.to_str().ok()).map(str::to_owned);
-        let body = resp.text().await?;
+        Ok(Answer { status, location, body: resp.text().await? })
+    }
+
+    /// A successful answer's JSON, or the error it stands for.
+    fn decode<T: DeserializeOwned>(a: Answer) -> Result<T, GateError> {
+        let Answer { status, location, body } = a;
         if (200..300).contains(&status) {
             return serde_json::from_str(&body).map_err(|_| GateError::Unexpected { status, body });
         }
@@ -260,6 +361,8 @@ impl GateClient {
         }
         match serde_json::from_str::<ConnectError>(&body) {
             Ok(e) => Err(match e.code.as_str() {
+                "aborted" => GateError::StaleVersion,
+                "config_file" => GateError::ConfigFile(e.message),
                 "failed_precondition" if e.message.contains("version does not match") => GateError::StaleVersion,
                 "failed_precondition" => GateError::RestartRequired(e.message),
                 "invalid_argument" => GateError::InvalidArgument(e.message),
@@ -271,19 +374,123 @@ impl GateClient {
         }
     }
 
+    async fn call<Req: Serialize, Resp: DeserializeOwned>(&self, rpc: &str, req: &Req) -> Result<Resp, GateError> {
+        let body = serde_json::to_string(req).map_err(|e| GateError::InvalidArgument(e.to_string()))?;
+        Self::decode(self.send(reqwest::Method::POST, &format!("/{SERVICE}/{rpc}"), Some(body)).await?)
+    }
+
+    /// The agent's status, or `None` when the URL serves Gate's API (which
+    /// has no such path). Remembers the answer.
+    async fn agent_status(&self) -> Result<Option<AgentStatus>, GateError> {
+        if self.kind.get() == Some(&ApiKind::GateApi) {
+            return Ok(None);
+        }
+        let a = self.send(reqwest::Method::GET, "/v1/status", None).await?;
+        if a.status == 404 {
+            let _ = self.kind.set(ApiKind::GateApi);
+            return Ok(None);
+        }
+        let st: AgentStatus = Self::decode(a)?;
+        if st.agent != AGENT {
+            let _ = self.kind.set(ApiKind::GateApi);
+            return Ok(None);
+        }
+        let _ = self.kind.set(ApiKind::Agent);
+        Ok(Some(st))
+    }
+
+    async fn kind(&self) -> Result<ApiKind, GateError> {
+        match self.kind.get() {
+            Some(k) => Ok(*k),
+            None => self.agent_status().await.map(|s| if s.is_some() { ApiKind::Agent } else { ApiKind::GateApi }),
+        }
+    }
+
+    /// Gate's status. Through the agent, an error if Gate's API does not
+    /// answer the agent (Gate is probably down): the gateway then counts as
+    /// unreachable, as it would behind the API front.
     pub async fn get_status(&self) -> Result<Status, GateError> {
-        self.call("GetStatus", &serde_json::json!({})).await
+        match self.agent_status().await? {
+            Some(st) => {
+                if let Some(e) = st.gate_error {
+                    return Err(GateError::Rpc { code: "gate_unavailable".into(), message: format!("gate-agent: {e}") });
+                }
+                let mut s = st.gate.unwrap_or(Status { version: String::new(), mode: String::new(), lite: None, api: None });
+                s.api = Some(ApiKind::Agent);
+                Ok(s)
+            }
+            None => {
+                let mut s: Status = self.call("GetStatus", &serde_json::json!({})).await?;
+                s.api = Some(ApiKind::GateApi);
+                Ok(s)
+            }
+        }
+    }
+
+    async fn agent_config(&self) -> Result<AgentConfig, GateError> {
+        let c: AgentConfig = Self::decode(self.send(reqwest::Method::GET, "/v1/config", None).await?)?;
+        if let Some(e) = &c.gate_error {
+            return Err(GateError::Rpc { code: "gate_unavailable".into(), message: format!("gate-agent: {e}") });
+        }
+        Ok(c)
     }
 
     pub async fn get_config(&self) -> Result<ConfigSnapshot, GateError> {
-        self.call("GetConfig", &serde_json::json!({})).await
+        if self.kind().await? == ApiKind::GateApi {
+            return self.call("GetConfig", &serde_json::json!({})).await;
+        }
+        let c = self.agent_config().await?;
+        let mut warnings = vec![];
+        let payload = match c.effective {
+            Some(effective) => {
+                // the panel plans against what Gate runs; say so when the
+                // file holds something else (a reload Gate rejected)
+                let routes = |p: &str| parse_gate_config(p, None).map(|c| c.routes).ok();
+                if let (Some(file), Some(running)) = (routes(&c.payload), routes(&effective)) {
+                    if !routes_equivalent(&file, &running) {
+                        warnings.push(
+                            "Gate is not running the routes in its config file: it probably rejected the last reload \
+                             (`docker compose logs gate`, look for `config reload rejected`)"
+                                .into(),
+                        );
+                    }
+                }
+                effective
+            }
+            None => c.payload,
+        };
+        Ok(ConfigSnapshot { payload, version: c.version, warnings })
     }
 
-    /// Replaces `config.lite.routes` (RFC 7396: arrays are replaced whole).
+    /// Replaces `config.lite.routes`. Through Gate's API, an RFC 7396 merge
+    /// patch (arrays are replaced whole); through gate-agent, an edit of the
+    /// config file, confirmed once Gate runs the new routes (when the agent
+    /// can see Gate's API). `persist` applies to Gate's API only: the agent
+    /// always writes the file.
     pub async fn apply_routes(&self, routes: &[LiteRoute], if_match: &str, persist: bool) -> Result<ApplyResult, GateError> {
-        let patch = serde_json::json!({ "config": { "lite": { "routes": routes } } });
-        let req = ApplyRequest { merge_patch: patch.to_string(), if_match, persist };
-        self.call("ApplyConfig", &req).await
+        if self.kind().await? == ApiKind::GateApi {
+            let patch = serde_json::json!({ "config": { "lite": { "routes": routes } } });
+            let req = ApplyRequest { merge_patch: patch.to_string(), if_match, persist };
+            return self.call("ApplyConfig", &req).await;
+        }
+        let body = serde_json::to_string(&AgentPutRequest { routes, if_match })
+            .map_err(|e| GateError::InvalidArgument(e.to_string()))?;
+        let put: AgentPut = Self::decode(self.send(reqwest::Method::PUT, "/v1/routes", Some(body)).await?)?;
+        if put.gate_api {
+            let deadline = tokio::time::Instant::now() + RELOAD_WAIT;
+            loop {
+                let c = self.agent_config().await?;
+                let running = c.effective.as_deref().and_then(|p| parse_gate_config(p, None).ok()).map(|c| c.routes);
+                if running.is_some_and(|r| routes_equivalent(&r, routes)) {
+                    break;
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(GateError::NotLoaded(RELOAD_WAIT.as_secs()));
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+        }
+        Ok(ApplyResult { warnings: vec![], version: put.version })
     }
 }
 
@@ -347,6 +554,149 @@ mod tests {
     }
 
     const STATUS: &str = r#"{"version":"v0.83.4","mode":"lite"}"#;
+
+    /// A server that answers by request line (`GET /v1/status`); each entry
+    /// holds answers given in turn, the last one repeating.
+    async fn fake_paths(answers: Vec<(&'static str, Vec<(u16, String)>)>) -> (String, Arc<Mutex<Vec<String>>>) {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = format!("http://{}", l.local_addr().unwrap());
+        let seen = Arc::new(Mutex::new(vec![]));
+        let seen2 = seen.clone();
+        let answers = Arc::new(Mutex::new(answers));
+        tokio::spawn(async move {
+            loop {
+                let (mut s, _) = l.accept().await.unwrap();
+                let (seen, answers) = (seen2.clone(), answers.clone());
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 65536];
+                    let mut n = 0;
+                    loop {
+                        let mut head = String::new();
+                        loop {
+                            let r = s.read(&mut buf[n..]).await.unwrap_or(0);
+                            if r == 0 {
+                                return;
+                            }
+                            n += r;
+                            let txt = String::from_utf8_lossy(&buf[..n]).to_string();
+                            if let Some(i) = txt.find("\r\n\r\n") {
+                                let len = txt.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length: ").map(|v| v.trim().parse::<usize>().unwrap())).unwrap_or(0);
+                                if n >= i + 4 + len {
+                                    head = txt[..i].to_string();
+                                    buf.copy_within(i + 4 + len..n, 0);
+                                    n -= i + 4 + len;
+                                    break;
+                                }
+                            }
+                        }
+                        let line = head.lines().next().unwrap_or_default().rsplit_once(' ').map(|x| x.0).unwrap_or_default().to_string();
+                        seen.lock().unwrap().push(head.clone());
+                        let (status, body) = {
+                            let mut a = answers.lock().unwrap();
+                            match a.iter_mut().find(|(k, _)| *k == line) {
+                                Some((_, list)) if list.len() > 1 => list.remove(0),
+                                Some((_, list)) => list[0].clone(),
+                                None => (404, "404 page not found".to_string()),
+                            }
+                        };
+                        let resp = format!("HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}", body.len());
+                        if s.write_all(resp.as_bytes()).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        (addr, seen)
+    }
+
+    fn config_yaml(host: &str) -> String {
+        format!("config:\n  lite:\n    enabled: true\n    routes:\n      - host: {host}\n        backend: 10.0.0.1:25565\n")
+    }
+
+    fn agent_config(file_host: &str, running_host: Option<&str>) -> String {
+        serde_json::json!({
+            "payload": config_yaml(file_host), "version": format!("sha-{file_host}"),
+            "effective": running_host.map(config_yaml), "gate_error": null
+        })
+        .to_string()
+    }
+
+    const AGENT_STATUS: &str = r#"{"agent":"gate-agent","version":"1","gate":{"version":"v0.83.4","mode":"PROXY_MODE_LITE","lite":{"connections":3}},"gate_error":null}"#;
+
+    #[tokio::test]
+    async fn a_gateway_without_the_agent_is_reached_through_gates_api() {
+        let (u, seen) = fake_paths(vec![
+            ("POST /minekube.gate.v1.GateService/GetStatus", vec![(200, STATUS.into())]),
+            ("POST /minekube.gate.v1.GateService/GetConfig", vec![(200, r#"{"payload":"config: {}","version":"v1"}"#.into())]),
+        ])
+        .await;
+        let c = GateClient::new(&u, Some("tok".into())).unwrap();
+        let st = c.get_status().await.unwrap();
+        assert_eq!((st.version.as_str(), st.api), ("v0.83.4", Some(ApiKind::GateApi)));
+        assert_eq!(c.get_config().await.unwrap().version, "v1");
+        let lines: Vec<String> = seen.lock().unwrap().iter().map(|h| h.lines().next().unwrap().to_string()).collect();
+        // asked once, then remembered
+        assert_eq!(lines.iter().filter(|l| l.starts_with("GET /v1/status")).count(), 1, "{lines:?}");
+    }
+
+    #[tokio::test]
+    async fn the_agent_is_detected_and_its_apply_waits_for_gate() {
+        let (u, seen) = fake_paths(vec![
+            ("GET /v1/status", vec![(200, AGENT_STATUS.into())]),
+            (
+                "GET /v1/config",
+                vec![
+                    (200, agent_config("old.example.com", Some("old.example.com"))),
+                    // after the write: Gate has not reloaded yet, then has
+                    (200, agent_config("new.example.com", Some("old.example.com"))),
+                    (200, agent_config("new.example.com", Some("new.example.com"))),
+                ],
+            ),
+            ("PUT /v1/routes", vec![(200, r#"{"version":"sha-new","changed":true,"gate_api":true}"#.into())]),
+        ])
+        .await;
+        let c = GateClient::new(&u, Some("tok".into())).unwrap();
+        let st = c.get_status().await.unwrap();
+        assert_eq!((st.version.as_str(), st.api), ("v0.83.4", Some(ApiKind::Agent)));
+        let snap = c.get_config().await.unwrap();
+        assert_eq!(snap.version, "sha-old.example.com");
+        assert!(snap.warnings.is_empty());
+        let res = c.apply_routes(&[LiteRoute::new("new.example.com", "10.0.0.1:25565")], &snap.version, true).await.unwrap();
+        assert_eq!(res.version, "sha-new");
+        let heads = seen.lock().unwrap().clone();
+        let put = heads.iter().find(|h| h.starts_with("PUT /v1/routes")).unwrap();
+        assert!(put.to_ascii_lowercase().contains("authorization: bearer tok"));
+        assert_eq!(heads.iter().filter(|h| h.starts_with("GET /v1/config")).count(), 3);
+    }
+
+    #[tokio::test]
+    async fn the_agent_reports_what_gate_refused() {
+        let (u, _) = fake_paths(vec![
+            ("GET /v1/status", vec![(200, AGENT_STATUS.into())]),
+            ("GET /v1/config", vec![(200, agent_config("new.example.com", Some("old.example.com")))]),
+            ("PUT /v1/routes", vec![(409, r#"{"code":"aborted","message":"version does not match"}"#.into())]),
+        ])
+        .await;
+        let c = GateClient::new(&u, None).unwrap();
+        let snap = c.get_config().await.unwrap();
+        // the panel plans against what Gate runs, and says the file differs
+        assert!(snap.payload.contains("old.example.com"));
+        assert!(snap.warnings[0].contains("config reload rejected"), "{:?}", snap.warnings);
+        let r = c.apply_routes(&[LiteRoute::new("x.example.com", "10.0.0.1:1")], "stale", true).await;
+        assert!(matches!(r, Err(GateError::StaleVersion)), "{r:?}");
+    }
+
+    #[tokio::test]
+    async fn gate_down_behind_the_agent_is_an_error() {
+        let (u, _) = fake_paths(vec![(
+            "GET /v1/status",
+            vec![(200, r#"{"agent":"gate-agent","gate":null,"gate_error":"Gate's API is not answering"}"#.into())],
+        )])
+        .await;
+        let e = GateClient::new(&u, None).unwrap().get_status().await.unwrap_err();
+        assert!(e.to_string().contains("not answering"), "{e}");
+    }
 
     #[test]
     fn api_url_rules() {

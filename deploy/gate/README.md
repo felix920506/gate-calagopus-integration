@@ -1,14 +1,15 @@
 # Setting up a Gate gateway
 
-This directory is the kit for one gateway host: Gate in Lite mode, and Caddy
-in front of Gate's API so that only the panel can change its routes. This
-guide covers the gateway side from an empty host to a gateway the panel can
-manage, including how the panel authenticates on each channel.
+This directory is the kit for one gateway host: Gate in Lite mode, and
+**gate-agent**, a small Python daemon that changes Gate's routes for the
+panel. This guide covers the gateway side from an empty host to a gateway
+the panel can manage, including how the panel authenticates on each channel.
 
 - Installing the extension and configuring the panel: [`INSTALL.md`](../../INSTALL.md).
-- A Gate that already carries players: put the API front next to it without
-  restarting it, as in [INSTALL.md B2](../../INSTALL.md#b2-put-the-api-front-in-place-without-touching-gate),
+- A Gate that already carries players: put gate-agent next to it without
+  restarting it, as in [INSTALL.md B2](../../INSTALL.md#b2-put-gate-agent-next-to-gate-without-touching-gate),
   then come back here for the channel and its checks.
+- A gateway still on the older Caddy kit: [Moving from the Caddy kit](#moving-from-the-caddy-kit).
 - Rollout order, safety nets and rollback: the [runbook](../README.md).
 
 ## Contents
@@ -24,44 +25,58 @@ manage, including how the panel authenticates on each channel.
 9. [Register the gateway in the panel](#7-register-the-gateway-in-the-panel)
 10. [Updating](#updating)
 11. [Rotating credentials](#rotating-credentials)
-12. [Troubleshooting](#troubleshooting)
+12. [Moving from the Caddy kit](#moving-from-the-caddy-kit)
+13. [Troubleshooting](#troubleshooting)
 
 ## What runs on a gateway
 
 ```
- players ──► :25565  Gate (Lite mode)        routes from the panel, persisted in gate/config.yml
-                      │
-                      └─ API 127.0.0.1:8080  no authentication: never reachable from outside
-                               ▲
- panel ──► channel ──► Caddy ──┘             checks who is calling, then the bearer token
+ players ──► :25565  Gate (Lite mode) ◄── reloads gate/config.yml when it changes
+                      │                          ▲
+                      └─ API 127.0.0.1:8080      │ edits config.lite.routes only
+                               ▲ (read only)     │
+ panel ──► channel ──► gate-agent ───────────────┘
+                      checks who is calling, then the bearer token
 ```
+
+gate-agent replaces the `lite.routes` list in `gate/config.yml`, in place,
+and nothing else: your comments, key order and every other setting stay as
+you wrote them, so the file stays easy to read and to edit by hand. Gate's
+auto config reload loads the change, usually within a second. The agent
+reads Gate's own API on loopback only to report Gate's version and to
+confirm that Gate loaded the new routes; it never writes through it, and
+Gate mounts its config directory read-only.
 
 | File | What it is |
 |---|---|
-| `compose.yml` | Gate and Caddy, both on host networking |
+| `compose.yml` | Gate and gate-agent, both on host networking |
+| `agent/` | gate-agent: `gate-agent.py` (Python 3.10+, PyYAML) and its `Dockerfile` |
 | `ingress.yml`, `inner.yml` | Gate config templates; one becomes `gate/config.yml` |
-| `env.example` | Copied to `.env`: the API token and the LAN channel's settings |
-| `Caddyfile` | The API front. Always serves the tailnet port `:8444`; imports `enabled/*.caddy` |
-| `lan-https.caddy` | The LAN entry point. Off until copied into `enabled/` |
+| `env.example` | Copied to `.env`: the API token and the channel settings |
 | `lan-tls.sh` | Certificates for the LAN channel, written to `lan/` |
 | `nftables.conf` | Host firewall example |
 
+gate-agent listens only on the ports you give it (`:8444`, and `:8446` for
+the LAN channel). It opens nothing else, so it sits next to other web
+servers or proxies on the same host without conflicts.
+
 ## How the panel authenticates
 
-Gate's API has no authentication of its own, so it only listens on loopback,
-and Caddy is the only way in. Every request has to pass **two** checks:
+Gate's API has no authentication of its own, so it only listens on loopback.
+gate-agent is the only way in, and every request has to pass **two** checks:
 
 1. **Who is calling**, decided by the channel, before any HTTP is read.
 2. **The bearer token** (`Authorization: Bearer <GATE_API_TOKEN>`). Each
    gateway should have its own token.
 
-Anything that fails either check gets `401 unauthorized` (or no TLS session
-at all, on the LAN channel). Only requests that pass both reach Gate.
+A source address that isn't allowed gets the connection closed; a wrong or
+missing token gets `401`. Only requests that pass both can read the config
+or change the routes.
 
 | Channel | Port on the gateway | Check 1: who is calling | Encryption |
 |---|---|---|---|
-| **Tailnet** | `:8444`, on `tailscale0` | The tailnet policy lets only `tag:gate-panel` devices reach `tag:gate:8444`. Caddy also requires a tailnet source address. | WireGuard |
-| **LAN** | `:8446` | Mutual TLS: the panel must present a client certificate this gateway trusts (`lan/panel-clients.pem`), and come from `LAN_PANEL_IPS`. The panel in turn accepts only this gateway's own certificate. | TLS, both certificates pinned |
+| **Tailnet** | `:8444` (`TAILNET_LISTEN`), on `tailscale0` | The tailnet policy lets only `tag:gate-panel` devices reach `tag:gate:8444`. gate-agent also requires a tailnet source address (`TAILNET_IPS`). | WireGuard |
+| **LAN** | `:8446` (`LAN_LISTEN`) | Mutual TLS: the panel must present a client certificate this gateway trusts (`lan/panel-clients.pem`), and come from `LAN_PANEL_IPS`. The panel in turn accepts only this gateway's own certificate. | TLS, both certificates pinned |
 
 Two more trust boundaries are on the player side:
 
@@ -102,10 +117,10 @@ gateways.
 
 Both templates already set what the panel needs: Lite mode on, one
 placeholder route (Gate refuses an empty list; there is deliberately no
-catch-all, so unknown addresses get no answer), and the API on
-`127.0.0.1:8080`. Keep a copy of the template:
-once the panel manages the gateway, Gate rewrites `gate/config.yml` (without
-comments) after each change. The panel only ever changes `lite.routes`.
+catch-all, so unknown addresses get no answer), and Gate's API on
+`127.0.0.1:8080`. Once the panel manages the gateway, gate-agent replaces the
+list under `routes:` and leaves the rest of the file, comments included, as
+it is. You can keep editing everything outside `lite.routes` by hand.
 
 ## 3. Create the API token
 
@@ -150,9 +165,10 @@ The tailnet decides who may connect; nothing is opened on the internet.
    host (not in the panel container). The container reaches the tailnet
    through the host.
 
-`:8444` is in the base `Caddyfile`, so there is nothing to enable. Plain
-`http://` is fine here: WireGuard encrypts and authenticates both ends, and
-the panel accepts plain HTTP only for tailnet, private and loopback addresses.
+The tailnet channel is on by default (`TAILNET_LISTEN=0.0.0.0:8444`), so there
+is nothing to enable. Plain `http://` is fine here: WireGuard encrypts and
+authenticates both ends, and the panel accepts plain HTTP only for tailnet,
+private and loopback addresses.
 
 ### LAN (mutual TLS)
 
@@ -182,15 +198,13 @@ certificates the other side gave it.
 
    Compare the fingerprint with the one the panel shows. The file holds only
    the public certificate; the panel's private key never leaves the panel.
-4. **Allow the panel's address and enable the entry point.** Set
-   `LAN_PANEL_IPS` in `.env` to the panel's LAN address (CIDRs, separated by
-   spaces), then:
+4. **Turn the LAN channel on.** In `.env`, uncomment `LAN_LISTEN` and set
+   `LAN_PANEL_IPS` to the panel's LAN address (CIDRs, separated by spaces).
+   To serve the LAN only, also set `TAILNET_LISTEN=` (empty).
 
-   ```sh
-   cp lan-https.caddy enabled/
-   ```
-
-The panel's API URL is `https://<LAN address>:8446`.
+The panel's API URL is `https://<LAN address>:8446`. gate-agent picks up
+changes `lan-tls.sh` makes to `lan/` on the next connection, without a
+restart.
 
 ## 5. Firewall
 
@@ -215,37 +229,38 @@ keep it across reboots, include it from `/etc/nftables.conf`.
 ## 6. Start and verify
 
 ```sh
-docker compose up -d
+docker compose up -d               # builds the gate-agent image the first time
 docker compose logs gate | grep -E 'lite mode|auto config reload'
+docker compose logs agent          # the channels it listens on, and the file it edits
 ss -ltnp | grep -E ':(8080|8444|8446)\b'
 ```
 
 Expect 8080 on `127.0.0.1` only, 8444, and 8446 with the LAN channel.
 
-Then check that the API front lets only the panel in. Run these on the
-gateway (`T` is the token):
+Then check that gate-agent lets only the panel in. Run these on the gateway
+(`T` is the token):
 
 ```sh
 T=$(sed -n 's/^GATE_API_TOKEN=//p' .env)
-api() { curl -s -o /dev/null -w '%{http_code}\n' -X POST -H 'Content-Type: application/json' -d '{}' "$@"; }
-R=minekube.gate.v1.GateService/GetStatus
+api() { curl -s -o /dev/null -w '%{http_code}\n' "$@"; }
 
-api http://127.0.0.1:8080/$R                                       # 200: Gate itself, loopback only
-api http://127.0.0.1:8444/$R -H "Authorization: Bearer $T"         # 401: not a tailnet address
+api -X POST -H 'Content-Type: application/json' -d '{}' \
+    http://127.0.0.1:8080/minekube.gate.v1.GateService/GetStatus   # 200: Gate itself, loopback only
+api http://127.0.0.1:8444/v1/status -H "Authorization: Bearer $T"  # 000: not a tailnet address, connection closed
 ```
 
 From the **panel host**, on the channel you set up:
 
 ```sh
 # tailnet
-api http://<tailnet ip>:8444/$R                                    # 401: no token
-api http://<tailnet ip>:8444/$R -H "Authorization: Bearer $T"      # 200
+api http://<tailnet ip>:8444/v1/status                                # 401: no token
+curl -s http://<tailnet ip>:8444/v1/status -H "Authorization: Bearer $T"   # {"agent": "gate-agent", ... "gate": {"version": ...}}
 # LAN (trust the gateway's certificate; the panel's client certificate is only in the panel)
-curl -sk https://<LAN address>:8446/                               # fails: no client certificate
+curl -sk https://<LAN address>:8446/v1/status                         # fails: no client certificate
 ```
 
 And from a machine that is neither: the API ports should time out (closed by
-the firewall) or answer 401. Never 200.
+the firewall) or close the connection. Never 200.
 
 ## 7. Register the gateway in the panel
 
@@ -262,23 +277,25 @@ the firewall) or answer 401. Never 200.
 
 The token is stored encrypted and never shown again.
 On save, the panel probes the gateway and records its version, inbound mode
-(direct or PROXY) and trusted proxies. A new gateway starts in **observe**
-mode: the panel shows what it would change and touches nothing until you
-switch it to managed (see [INSTALL.md](../../INSTALL.md)).
+(direct or PROXY) and trusted proxies; the Gateways tab shows
+"gate-agent (edits config.yml)" under the URL. A new gateway starts in
+**observe** mode: the panel shows what it would change and touches nothing
+until you switch it to managed (see [INSTALL.md](../../INSTALL.md)).
 
 ## Updating
 
-`compose.yml` uses the `latest` tag of Gate and Caddy. Docker
-doesn't fetch a newer image by itself: a gateway keeps the version it pulled
-until you pull again.
+`compose.yml` uses the `latest` tag of Gate, and builds gate-agent on Alpine's
+Python. Docker doesn't fetch a newer image by itself: a gateway keeps the
+version it pulled until you pull again.
 
 ```sh
-docker compose pull caddy && docker compose up -d caddy
+cp <new kit>/agent/* agent/        # when the kit has a new gate-agent
+docker compose build --pull agent && docker compose up -d agent
 ```
 
-That updates the API front without touching players. Updating Gate
-recreates its container, which drops the players connected to it, so do it
-in a maintenance window, one gateway at a time:
+That updates gate-agent without touching players. Updating Gate recreates its
+container, which drops the players connected to it, so do it in a maintenance
+window, one gateway at a time:
 
 ```sh
 docker compose pull gate && docker compose up -d gate
@@ -290,13 +307,13 @@ and no error. To go back, set a version tag (for example
 
 ## Rotating credentials
 
-- **API token.** Generate a new one in `.env`, recreate Caddy so it reads the
-  file again (a plain `restart` keeps the old environment), then enter the
-  new token in the panel (Gateways → Edit):
+- **API token.** Generate a new one in `.env`, recreate gate-agent so it reads
+  the file again (a plain `restart` keeps the old environment), then enter
+  the new token in the panel (Gateways → Edit):
 
   ```sh
   sed -i "s/^GATE_API_TOKEN=.*/GATE_API_TOKEN=$(openssl rand -hex 32)/" .env
-  docker compose up -d --force-recreate caddy
+  docker compose up -d --force-recreate agent
   ```
 
   Passes in between get 401 for this gateway; Gate keeps its routes meanwhile.
@@ -306,17 +323,66 @@ and no error. To go back, set a version tag (for example
   channel at once. Rejoin with a new `tag:gate` key; the 100.x address
   changes, so update the API URL in the panel.
 
+## Moving from the Caddy kit
+
+Earlier builds of this kit put Caddy in front of Gate's API, and the panel
+changed routes through Gate's `ApplyConfig`, which rewrote `config.yml` in
+expanded form. The panel still supports such gateways, and tells the two
+apart by itself: it asks `GET /v1/status` first, which only gate-agent
+answers. So a gateway moves over by swapping Caddy for gate-agent behind the
+same URL and token, with nothing to change in the panel and no Gate restart:
+
+1. **Tidy the config file (optional).** Gate's rewrites expanded it with
+   every default. gate-agent edits it as it is, so you can keep it. To get a
+   short file back, write the settings you actually use into a new
+   `gate/config.yml` (start from `ingress.yml` or `inner.yml`) and copy the
+   current `lite.routes` list into it; check with **Gateways → Diff** that
+   nothing else changed. Gate reloads it on save; settings that need a
+   restart (the bind address, the trusted proxies, the API) must stay as they
+   are until the next restart.
+2. **Copy the new kit files** next to your `.env`, `gate/` and `lan/`,
+   keeping the old compose file for a way back:
+
+   ```sh
+   cd /opt/gate && cp compose.yml compose.caddy.yml
+   cp -r <new kit>/{agent,compose.yml,env.example,lan-tls.sh} /opt/gate/
+   ```
+
+3. **Port the LAN setting.** If `enabled/lan-https.caddy` exists, add
+   `LAN_LISTEN=0.0.0.0:8446` to `.env` (`LAN_PANEL_IPS` is already there).
+   The certificates in `lan/` are used as they are.
+4. **Swap Caddy for gate-agent.** `--remove-orphans` stops Caddy, which is no
+   longer in `compose.yml`; Gate isn't recreated unless its service changed:
+
+   ```sh
+   docker compose up -d --remove-orphans agent
+   docker volume rm gate_caddy-data gate_caddy-config 2>/dev/null   # Caddy's state, no longer used
+   rm -f Caddyfile lan-https.caddy && rm -rf enabled
+   ```
+
+   The kit's `compose.yml` mounts Gate's config read-only; that takes effect
+   when Gate is next recreated (`docker compose up -d gate`, which drops its
+   players), so do it in your next maintenance window.
+5. **Probe** the gateway in the panel. The Gateways tab shows
+   "gate-agent (edits config.yml)" under the URL.
+
+To go back before step 4's `rm`, run `docker compose -f compose.caddy.yml up -d
+--remove-orphans caddy`; the panel switches back to Gate's API by itself.
+
 ## Troubleshooting
 
 | Symptom in the panel | Likely cause |
 |---|---|
-| `401` | Wrong token, or the request comes from an address Caddy doesn't accept: on the tailnet, a non-tailnet source; on the LAN, an address outside `LAN_PANEL_IPS`. After editing `.env`, recreate Caddy (`docker compose up -d --force-recreate caddy`). |
-| `421 Misdirected Request` on the LAN | An old Caddyfile without the `strict_sni_host insecure_off` block at the top. Copy the current `Caddyfile`. |
+| `401` | Wrong token. After editing `.env`, recreate gate-agent (`docker compose up -d --force-recreate agent`). |
+| Connection closed or reset, no HTTP status | The source address isn't allowed: on the tailnet, a non-tailnet source; on the LAN, an address outside `LAN_PANEL_IPS`. `docker compose logs agent` names the refused address. |
 | TLS error on the LAN: certificate not trusted | The certificate in the panel's field isn't the one the gateway serves, for example after `lan-tls.sh renew` + `activate` without adding the new one in the panel first. |
 | TLS handshake refused on the LAN | The gateway doesn't trust the panel's current client certificate: run `lan-tls.sh trust-panel` with it, or check `lan-tls.sh show`. |
-| Connection refused or timeout | The entry point isn't enabled (no file in `enabled/`, or Caddy not restarted after adding one), the firewall blocks it, or on the tailnet the policy or the panel host's `tag:gate-panel` is missing. |
-| `404` (`unexpected response (HTTP 404)`, often `404 page not found`) | Gate is too old: its API lacks the calls the panel uses (`GetStatus`, `GetConfig`, `ApplyConfig`). Run Gate v0.83.4 or newer: `docker compose pull gate && docker compose up -d gate` (this drops connected players). `curl` from step 6 shows the version once it answers. |
-| `the API URL redirects (HTTP 308) to …` | The API URL's port or scheme points at something other than the channel, typically port 80 where Caddy redirects plain HTTP to HTTPS. Use the channel's URL: `http://<tailnet ip>:8444` or `https://<LAN address>:8446`. |
+| Connection refused or timeout | gate-agent isn't listening on that port (`LAN_LISTEN` unset, or not recreated after editing `.env`), the firewall blocks it, or on the tailnet the policy or the panel host's `tag:gate-panel` is missing. |
+| `gate-agent: Gate's API (http://127.0.0.1:8080) is not answering` | Gate is down, or its API is off or elsewhere: check `docker compose logs gate` and that `api.bind` is `127.0.0.1:8080`. A Gate older than v0.83.4 lacks `GetConfig`: update it, or set `GATE_API=` (empty) in `.env` so the panel trusts the file alone. |
+| `gate-agent wrote the routes … but Gate did not load them` | Gate rejected the file on reload: `docker compose logs gate` shows `config reload rejected`. `parse_failed` means a hand edit broke the YAML; `unsupported` means a hand edit changed a setting that needs a restart (Gate then ignores the whole file until it restarts). Fix or restart, and the next pass applies again. |
+| Warning: `Gate is not running the routes in its config file` | The same as above, found while reading: the file and what Gate runs differ. |
+| `gate-agent cannot edit Gate's config file: …` | gate-agent can't edit the file safely: `config.lite.routes` is missing, not a list, written with anchors, or the file isn't valid YAML. The message says which; nothing was written. |
+| `404` (`unexpected response (HTTP 404)`) | The URL reaches neither gate-agent nor Gate's API, or (Caddy kit) Gate is older than v0.83.4 and lacks the calls the panel uses. |
+| `the API URL redirects (HTTP 308) to …` | The API URL points at something other than gate-agent, for example another web server on port 80. Use the channel's URL: `http://<tailnet ip>:8444` or `https://<LAN address>:8446`. |
 | A route you deleted from `gate/config.yml` comes back | The gateway is managed, so the panel writes its whole route list on every pass. A route kept from an import (a glob, another backend, your own catch-all) is removed in the panel under **Gateways → Kept routes**. |
-| `502` | Caddy is up but Gate's API isn't: check `docker compose logs gate` and that `api.bind` is `127.0.0.1:8080`. |
 | Players can't get through an inner gateway | The upstream gateway's egress IP isn't in `proxyProtocolTrustedProxies` (Gate rejects its PROXY headers), or the link doesn't send PROXY protocol. The panel reports both as topology problems; after editing the trusted list, restart the inner gateway and probe it again. |

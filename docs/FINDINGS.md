@@ -327,7 +327,7 @@ Two outside reviews (GPT 6.1 Sol, then DeepSeek V4.1 Flash, both static and give
 ### Real-node and LAN tests
 
 - `lab/wings-check.sh` (30 checks): a real Calagopus Wings 1.2.11 node on the host's Docker, created through the panel's admin API. The panel creates, installs (Mojang's server jar), starts, stops and deletes servers on it. A vanilla 1.21.4 server is routed through gw-in-1/gw-in-2 → FRA inner gateways and answers a status ping with its own MOTD; a Java bot in a "Generic" nest is created on the same node and stays excluded; an admin exclusion removes and restores the route; deleting the server removes its container, hostname, route and record.
-- `lab/lan-check.sh` (25 checks): the gateway kit from `deploy/gate` unchanged (compose, Caddyfile, `lan-https.caddy`, `lan-tls.sh`, `nftables.conf`), on a Docker LAN with the panel, following INSTALL.md. Covers trust both ways, the fetched certificate matching the file, probing and applying over mutual TLS, a player routed through it, the kit's firewall stopping other LAN hosts, a missing or self-made client certificate refused at the handshake, Gate's API and the tailnet port unreachable from the LAN, Caddy and panel restarts, and the client key stored encrypted.
+- `lab/lan-check.sh` (25 checks at the time): the gateway kit from `deploy/gate` unchanged (compose, Caddyfile, `lan-https.caddy`, `lan-tls.sh`, `nftables.conf`), on a Docker LAN with the panel, following INSTALL.md. Covers trust both ways, the fetched certificate matching the file, probing and applying over mutual TLS, a player routed through it, the kit's firewall stopping other LAN hosts, a missing or self-made client certificate refused at the handshake, Gate's API and the tailnet port unreachable from the LAN, Caddy and panel restarts, and the client key stored encrypted.
 - Headscale was not tried: it replaces only the coordination server, and the gateways and the panel host run the same Tailscale client.
 
 ## 24. Scope narrowed (2026-12-05)
@@ -336,3 +336,28 @@ To keep the trial build small, three parts were removed:
 - **The HTTPS fallbacks** (D15's fallback, D18): the Cloudflare Tunnel and public HTTPS entry points, the Access service token, the fallback switches and their columns (dropped by the `…_drop_fallbacks` migration). A gateway is reached over the tailnet or a LAN only; while that path is down it keeps its last routes.
 - **`gatectl`**, the prototype command-line controller (§13), with its lab scenario and import demo. The extension covers everything it did.
 - **The Tailcat templates** (§18). The findings above stay as the record of what was tested.
+
+## 25. gate-agent replaces the Caddy front and ApplyConfig (2026-12-05)
+
+Two problems with the earlier gateway kit, from operating it:
+
+- **`ApplyConfig{persist}` wrecks the config file.** Gate writes back its full effective config: every default expanded, comments and order gone. A minimal Lite config grows into a long machine-written file that is hard to review or edit by hand (F8).
+- **Caddy is the wrong tool for the auth layer.** Gateway hosts often run other proxies, other Caddy installs included, and a second Caddy brings its own ports, admin endpoint (`localhost:2019`) and configuration language for what is a token check and a client-certificate check.
+
+**Change (D20).** gate-agent (`deploy/gate/agent/gate-agent.py`, Python 3.10+ and PyYAML, about 450 lines) runs next to Gate:
+
+| | |
+|---|---|
+| Edits | Only `config.lite.routes`, located with PyYAML's node positions and replaced as text; the rest of the file is kept byte for byte. The result is parsed again and must equal the old document with only the routes swapped, or nothing is written. Anchors, flow-style parents, a missing list or several documents are refused with a message. |
+| Writes | A temporary file in the same directory, `fsync`, rename; mode and owner kept. Optimistic concurrency: `PUT /v1/routes {routes, ifMatch}` with the sha256 of the file, 409 if it changed. |
+| Loads | Gate's auto reload (`fsnotify`). Measured on v0.83.4: a rename is picked up in well under a second, repeatedly; a parse error or a restart-required change makes Gate reject the whole file and keep what it runs. Gate now mounts its config read-only. |
+| Confirms | When Gate's API is on (loopback), the agent passes Gate's `GetStatus` and `GetConfig` through, and the panel polls until Gate runs the new routes (10 s), or reports that Gate rejected the file. Reading, the panel plans against what Gate runs and warns when the file differs. Gate down (its API silent) counts as the gateway being unreachable, as before. Without the API (`GATE_API=`), the file alone counts. |
+| Channels | The same as before, on the same ports: plain HTTP on `:8444` from tailnet addresses, mutual TLS on `:8446` from `LAN_PANEL_IPS`, with the bearer token on both. The trusted panel certificates are self-signed leaves, so OpenSSL verifies with `VERIFY_X509_PARTIAL_CHAIN`; changes `lan-tls.sh` makes are picked up on the next connection. |
+
+**Both kits in the panel.** `gate-client` asks `GET /v1/status` first: gate-agent answers it, Gate's API (behind Caddy or not) answers 404, and the client uses `GetStatus`/`GetConfig`/`ApplyConfig` as before. The answer is remembered for the pass. No migration and no new field: a gateway moves to gate-agent by swapping the daemon behind the same URL and token. The Gateways tab shows which one answered (`detected.api`).
+
+**Tested:**
+- `deploy/gate/agent/test_gate_agent.py`: the splice on the kit's templates and on block, indentless, flow, empty, CRLF and block-scalar layouts, the refusals, the token, stale versions, and closed connections for other sources.
+- `gate-client` unit tests: detection both ways, an apply that waits for Gate's reload, a file Gate rejected, Gate down behind the agent.
+- `lab/ext-e2e.sh` (158 checks) and `lab/lan-check.sh` (31): gw-in-1 and the LAN kit run gate-agent, the other four lab gateways Gate's API, in the same passes. Covered: detection both ways, the token and source checks, the routes written with the operator's comments kept and no defaults expanded, Gate's config mounted read-only, LAN mutual TLS with both certificate rotations picked up without restarts, and players routed through two hops.
+

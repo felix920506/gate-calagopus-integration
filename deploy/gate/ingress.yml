@@ -1,6 +1,7 @@
 # Ingress gateway (inbound mode "direct"): players connect here; DNS edge
 # records (A/AAAA, managed by you) point at this host.
-# The panel replaces config.lite.routes and nothing else.
+# gate-agent replaces config.lite.routes for the panel, in place; the rest
+# of this file, comments included, stays as you wrote it.
 config:
   bind: 0.0.0.0:25565
   lite:
@@ -10,9 +11,11 @@ config:
       # sends this host (.invalid never resolves). There is no catch-all:
       # Gate closes a connection for an unknown address without answering,
       # so scanners don't learn there is a Minecraft server here. The panel
-      # replaces this list once the gateway is managed.
+      # replaces this list (through gate-agent) once the gateway is managed.
       - host: unrouted.invalid
         backend: 127.0.0.1:1
+# Loopback only, never published: gate-agent reads Gate's version and the
+# routes Gate actually loaded from it; nothing in this kit writes through it.
 api:
   enabled: true
   bind: 127.0.0.1:8080

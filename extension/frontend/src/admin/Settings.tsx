@@ -70,6 +70,7 @@ export default function Settings() {
         />
         <Switch
           label="Write applied routes to the gateways' config files"
+          description="Gateways reached through Gate's API (the older kit) only. gate-agent always edits the config file."
           checked={general.persist}
           onChange={(e) => setGeneral({ ...general, persist: e.currentTarget.checked })}
         />

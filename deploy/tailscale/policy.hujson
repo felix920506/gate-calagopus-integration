@@ -8,7 +8,7 @@
 		"tag:gate":       ["autogroup:admin"],
 	},
 	"acls": [
-		// control channel: the panel host(s) to every gateway's API front
+		// control channel: the panel host(s) to every gateway's gate-agent
 		{"action": "accept", "src": ["tag:gate-panel"], "dst": ["tag:gate:8444"]},
 		// Gateways need no other tailnet access for the control channel.
 		// (Hops over the tailnet would add: tag:gate -> tag:gate:25565.)

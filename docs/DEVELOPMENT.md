@@ -16,14 +16,14 @@ Only Docker is needed: Rust builds run inside `rust:1-slim-bookworm`
 |---|---|
 | `crates/core` (`gate-routing-core`) | Pure logic with no I/O. It covers:<br>• the model and Lite route type<br>• graph validation (DAG, D12/D14, trust coverage)<br>• path computation and route rendering<br>• Gate config parsing<br>• the Cloudflare DNS planner (create, update, delete, adopt, convert, conflict)<br>• the import classifier |
 | `crates/sync` (`gate-sync`) | One reconcile pass, run by the extension: probe, render, apply inner gateways first with ready-hop gating, then DNS for live hostnames. The caller persists what it learned about each gateway. |
-| `crates/gate-client` | ConnectRPC/JSON client for `GetStatus`, `GetConfig` and `ApplyConfig`, the API URL rules and LAN TLS (D17). |
+| `crates/gate-client` | Client for a gateway: gate-agent (`/v1/status`, `/v1/config`, `/v1/routes`) or, for the earlier kit, Gate's ConnectRPC/JSON API (`GetStatus`, `GetConfig`, `ApplyConfig`), detected per gateway. Also the API URL rules and LAN TLS (D17). |
 | `crates/cloudflare` | Cloudflare v4 DNS records client: list by comment/name, CRUD, batch. |
 | `crates/cf-mock` | In-memory fake of the Cloudflare endpoints used. It enforces CNAME exclusivity and all-or-nothing batches. |
 | `crates/mctools` | Two lab tools:<br>• `mc-echo`, a fake Minecraft backend that reports the hostname and client IP it sees and honours PROXY v1/v2<br>• `mcping`, a status/login client that can prepend a PROXY v2 header |
 | `extension/` | The Calagopus extension, in the archive layout: `Metadata.toml`, `backend/` (Rust; the admin API is `src/routes/admin/`, one file per area), `frontend/` (React; the admin page is `src/AdminPage.tsx` over `src/admin/<Tab>.tsx`), `migrations/`. |
 | `scripts/package-extension.py` | Builds `dist/dev_felix920506_gaterouting.c7s.zip`, vendoring the four shared crates into `backend/vendor/`. |
 | `scripts/ext-dev-build.sh` | Dev loop: compiles the panel with the extension in a container made from the heavy image (about a minute per change). |
-| `deploy/` | Operations runbook, plus gateway host templates: Gate config for ingress and inner gateways, Caddy (token on the tailnet, mutual TLS on a LAN), compose, nftables and a tailnet policy fragment. |
+| `deploy/` | Operations runbook, plus gateway host templates: Gate config for ingress and inner gateways, gate-agent (`deploy/gate/agent`: edits `lite.routes` in place; token on the tailnet, mutual TLS on a LAN), compose, nftables and a tailnet policy fragment. |
 | `lab/` | Compose lab, Gate bootstrap configs, panel seed, and the `lab.sh`, `ext-e2e.sh` and other check scripts. |
 
 ## Build and test
@@ -32,7 +32,7 @@ All builds run in Docker, so no local Rust or Node toolchain is needed.
 
 | Task | Command |
 |---|---|
-| Unit tests | `scripts/cargo.sh test --workspace` |
+| Unit tests | `scripts/cargo.sh test --workspace`, and for gate-agent `python3 -m unittest discover -s deploy/gate/agent` (needs PyYAML) |
 | Build the lab tools (Cloudflare mock, fake backends, ping client) | `lab/lab.sh build` |
 | Start the lab: a panel, five Gate instances, a Cloudflare mock and fake backends | `lab/lab.sh up` |
 | Install the extension in the lab panel (http://127.0.0.1:18000) | `lab/lab.sh ext` |
@@ -55,7 +55,7 @@ Create the release in GitHub's web interface with a new tag such as `v1.2.0` (or
 The panel is at http://127.0.0.1:18000. `ext-e2e.sh` creates the admin `labadmin` / `lab-admin-password`. Each script resets the lab first: the seed empties the extension's tables and settings.
 
 Topology:
-- `player` connects to the ingress gateways `gw-in-1` (whose API sits behind Caddy with a bearer token) and `gw-in-2`. Both are direct-mode and forward over PROXY to the proxy-mode inner gateways `gw-fra-a` and `gw-fra-b`, which reach node `fra-1`.
+- `player` connects to the ingress gateways `gw-in-1` (managed through gate-agent with a bearer token, built from `deploy/gate/agent`) and `gw-in-2`. The other four gateways expose Gate's own API on mgmt, so the lab covers both ways the panel reaches a gateway. Both are direct-mode and forward over PROXY to the proxy-mode inner gateways `gw-fra-a` and `gw-fra-b`, which reach node `fra-1`.
 - `gw-in-3` is a direct ingress that reaches node `ams-1` without any hop.
 - Edge targets are `edge-eu` (gw-in-1, gw-in-2) and `edge-ams` (gw-in-3), as operator-managed A records in the mock zone.
 - The panel container joins the lab's management network (10.50.0.3), so the extension can reach the gateway APIs and the Cloudflare mock.
@@ -80,7 +80,7 @@ Topology:
   - "start from scratch" leaves their servers out of the queue, and assigning them a hostname is refused;
   - a server override and an egg override each join or leave the queue; a hostname kept on an excluded server is flagged;
   - changing a server's egg through the panel's own API queues it, and changing it back removes it.
-- **LAN channel (D17):** gw-in-1 is switched to mutual TLS with the production `lan-https.caddy` and `lan-tls.sh`. The checks cover the fingerprint comparison, token re-entry, probing, syncing and routing over it, both staged rotations, and the hints for an untrusted certificate on either side.
+- **LAN channel (D17):** gw-in-1's gate-agent is switched to mutual TLS with certificates from the production `lan-tls.sh`. The checks cover the fingerprint comparison, token re-entry, probing, syncing and routing over it, both staged rotations, and the hints for an untrusted certificate on either side.
 - **User view:** the server API lists hostnames, their live state and the limit, and `feature_limits.hostnames` appears on the server object.
 - **Background loop:** suspension shows its MOTD; deleting a hostname removes its record without a manual sync.
 - **Import scan:** the managed setup classifies cleanly.

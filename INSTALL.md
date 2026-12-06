@@ -17,7 +17,7 @@ Every path ends the same way. Gateways join in **observe** mode, so the panel on
 - **Panel:** Calagopus **1.2.11 or newer**, with the `:heavy` image, which compiles extensions. With several panel processes, only the primary one (`APP_PRIMARY`) runs the background sync.
 - **Gateways:** Gate **v0.83.4 or newer** in Lite mode, with Docker Compose on each gateway host.
 - **DNS:** a Cloudflare zone and a custom API token with `Zone → DNS → Edit` and `Zone → Zone → Read` on that zone.
-- **Control channel:** one of these, so the panel can reach each gateway's API:
+- **Control channel:** one of these, so the panel can reach gate-agent on each gateway:
   - a tailnet (Tailscale or Headscale) joining the panel host and the gateways; or
   - a private network that the panel and the gateways share (LAN, mutual TLS).
 - **Build machine:** Python 3.11+. The panel does the compiling.
@@ -93,7 +93,7 @@ For each existing Gate instance:
 
 - **Version:** Gate **v0.83.4 or newer** (v0.83.4 is the release the lab tested). The panel shows a warning on older ones. Update in your normal maintenance window, before starting.
 - **Lite mode:** `config.lite.enabled: true`. The panel manages only `lite.routes`, and leaves the rest of the config alone. Gate's full proxy mode isn't supported.
-- **API:** enable it on loopback only. Never expose 8080: Gate's API has no authentication.
+- **API (recommended, not required):** gate-agent reads Gate's API on loopback to report Gate's version and to confirm that Gate loaded each change. Never expose 8080: Gate's API has no authentication.
 
   ```yaml
   api:
@@ -101,21 +101,24 @@ For each existing Gate instance:
     bind: 127.0.0.1:8080
   ```
 
-  Add it at the top level of `config.yml`, next to `config:` ([before and after](#existing-gate-the-config-edit)). If the API isn't on yet, adding this block needs **one Gate restart**, which drops the players connected to it: Gate rejects it as a live reload (its log says `config reload rejected {"reason": "unsupported"}`) and keeps running without the API. Do it in a maintenance window, before B2. Leave `persist` on (the default), so that applied routes survive later restarts.
-- **The config file is rewritten.** Once managed, Gate writes `config.yml` back in expanded form, without comments, after each apply. Keep a copy of your hand-written file elsewhere.
+  Add it at the top level of `config.yml`, next to `config:` ([before and after](#existing-gate-the-config-edit)). If the API isn't on yet, turning it on needs **one Gate restart**, which drops the players connected to it: Gate rejects it as a live reload (its log says `config reload rejected {"reason": "unsupported"}`). Until then, run gate-agent with `GATE_API=` (empty) in its `.env`: it edits the file the same way, and the panel trusts the file alone, without Gate's version or a load confirmation. Restart in a maintenance window, then remove that line.
+- **Auto config reload** must be on (it is by default: Gate logs `auto config reload enabled` at start). gate-agent only edits the file; Gate loading it is what changes the routes.
+- **The config file stays yours.** gate-agent replaces the list under `config.lite.routes` and nothing else: comments, order and every other setting stay as written. It refuses (and writes nothing) if the file has no `config.lite.routes` list, or uses YAML anchors there.
 - **Inner gateways** (PROXY protocol behind another gateway): `proxyProtocolTrustedProxies` must list the egress IPs of every gateway that links to them. Gate doesn't hot-reload this list, so set it up now, with a CIDR wide enough for future upstreams.
 
-### B2. Put the API front in place, without touching Gate
+### B2. Put gate-agent next to Gate, without touching Gate
 
-Gate itself keeps running throughout this step. If Gate already runs from a compose file, add the `caddy` service from [`deploy/gate/compose.yml`](deploy/gate/compose.yml) next to it. Otherwise run the template's compose file with Caddy alone:
+Gate itself keeps running throughout this step. If Gate already runs from a compose file, add the `agent` service from [`deploy/gate/compose.yml`](deploy/gate/compose.yml) next to it, pointing at your Gate's config directory. Otherwise run the kit's compose file with gate-agent alone:
 
 ```sh
-sudo mkdir -p /opt/gate-api && sudo cp -r deploy/gate/. /opt/gate-api/ && cd /opt/gate-api
+sudo mkdir -p /opt/gate-agent && sudo cp -r deploy/gate/. /opt/gate-agent/ && cd /opt/gate-agent
 cp env.example .env && chmod 600 .env       # set GATE_API_TOKEN (openssl rand -hex 32)
-docker compose up -d caddy                  # Caddy only; your existing Gate keeps running
+# point the agent at your Gate's config directory: in compose.yml, under agent,
+# replace ./gate:/etc/gate with /path/to/your/gate/config/dir:/etc/gate
+docker compose up -d agent                  # gate-agent only; your existing Gate keeps running
 ```
 
-A sample compose file with Caddy added next to an existing Gate is in [Sample files](#existing-gate-adding-the-api-front-next-to-it). Caddy uses host networking and proxies to `127.0.0.1:8080`, which is wherever your Gate's API listens. Then choose the channel as in [A1](#a1-set-up-each-gateway-host).
+A sample compose file with gate-agent added next to an existing Gate is in [Sample files](#existing-gate-adding-gate-agent-next-to-it). gate-agent uses host networking and reads Gate's API on `127.0.0.1:8080`, which is wherever your Gate's API listens. If your config file isn't named `config.yml`, set `GATE_CONFIG=/etc/gate/<name>` in `.env`. Then choose the channel as in [A1](#a1-set-up-each-gateway-host).
 
 **Firewall:** merge the API lines from [`nftables.conf`](deploy/gate/nftables.conf) into your existing rules, rather than loading the example as it is. Its input chain drops everything it doesn't list. In nftables, a drop in any table wins, so loading it next to your current rules would also block whatever else the host serves.
 
@@ -180,38 +183,17 @@ To step back at any point, set the gateway to **Observe**. Its routes stay as th
 
 ### Gateways
 
-The base `Caddyfile` serves only the tailnet port `:8444`; the LAN entry point is a file in `enabled/`. When you update a gateway:
+Gateways set up with the earlier kit (Caddy in front of Gate's API) keep working after the panel upgrade: the panel detects, per gateway, whether gate-agent or Gate's API answers at the API URL, and uses either. Move each gateway to gate-agent when convenient, without a Gate restart and with no change in the panel: [Moving from the Caddy kit](deploy/gate/README.md#moving-from-the-caddy-kit). Until then:
 
-1. **Copy the new files** next to your `.env` and `gate/`, keeping both:
+1. **Remove the HTTPS fallback entry points**, once the panel reaches the gateway over the tailnet or the LAN: delete `enabled/public-https.caddy` and `enabled/cloudflare-tunnel.caddy` if present, and close ports 80 and 8443 in the firewall. Restart Caddy (`docker compose up -d --remove-orphans caddy && docker compose restart caddy`; `--remove-orphans` stops cloudflared if it ran), and delete the tunnel and its Access app in the Cloudflare dashboard.
+2. **Gateways → Probe** in the panel should report no error.
 
-   ```sh
-   cp deploy/gate/{Caddyfile,compose.yml,lan-https.caddy,lan-tls.sh} /opt/gate/
-   mkdir -p /opt/gate/enabled /opt/gate/lan
-   ```
-
-   The `compose.yml` mounts `./enabled` and `./lan` into Caddy. If you keep your own compose file, add both mounts:
-
-   ```yaml
-   - ./enabled:/etc/caddy/enabled:ro
-   - ./lan:/etc/caddy/lan:ro
-   ```
-
-2. **Remove the HTTPS fallback entry points**, once the panel reaches the gateway over the tailnet or the LAN: delete `enabled/public-https.caddy` and `enabled/cloudflare-tunnel.caddy` if present, and close ports 80 and 8443 in the firewall. The `--remove-orphans` in the next step stops cloudflared if it ran; delete the tunnel and its Access app in the Cloudflare dashboard.
-3. **Restart Caddy and check it:**
-
-   ```sh
-   cd /opt/gate && docker compose up -d --remove-orphans caddy && docker compose restart caddy
-   ss -ltnp | grep -E ':(8444|8446)\b'    # the channel you use is listening
-   ```
-
-   Then **Gateways → Probe** in the panel, which should report no error.
-
-Gate itself isn't touched, so players aren't affected by any of these steps: only Caddy restarts.
+Gate itself isn't touched, so players aren't affected by any of these steps.
 
 ### Turning features off after upgrading
 
 - **Hostname routing for a kind of server:** set its egg, or a single server, to **Exclude** in Server types.
-- **The LAN channel on a gateway host:** remove `enabled/lan-https.caddy` and restart Caddy.
+- **The LAN channel on a gateway host:** remove `LAN_LISTEN` from `.env` and run `docker compose up -d --force-recreate agent`.
 
 ---
 
@@ -306,13 +288,12 @@ Each gateway host has the kit from [`deploy/gate/`](deploy/gate/) in `/opt/gate`
 ```
 /opt/gate/
 ├── compose.yml              from the kit, unchanged
-├── Caddyfile                from the kit, unchanged
+├── agent/                   gate-agent.py and its Dockerfile, from the kit
 ├── .env                     yours (chmod 600)
 ├── gate/
-│   └── config.yml           from ingress.yml or inner.yml; Gate rewrites it once managed
-├── enabled/                 empty, or lan-https.caddy for the LAN channel
+│   └── config.yml           from ingress.yml or inner.yml; gate-agent edits only its lite.routes
 ├── lan/                     LAN channel only (lan-tls.sh writes it)
-├── lan-https.caddy, lan-tls.sh, nftables.conf
+├── lan-tls.sh, nftables.conf
 └── ...
 ```
 
@@ -331,10 +312,11 @@ GATE_API_TOKEN=3f1c...64 hex characters...9a0b
 GATE_API_TOKEN=8d2e...a different 64 hex characters...41c7
 ```
 
-The LAN channel adds one line, as in [`env.example`](deploy/gate/env.example):
+The LAN channel adds two lines, as in [`env.example`](deploy/gate/env.example):
 
 ```sh
-LAN_PANEL_IPS=192.168.1.5/32                # LAN channel: the panel's LAN address
+LAN_LISTEN=0.0.0.0:8446                     # LAN channel: mutual TLS
+LAN_PANEL_IPS=192.168.1.5/32                # the panel's LAN address
 ```
 
 ### Gateway: `compose.yml`
@@ -347,28 +329,22 @@ services:
     image: ghcr.io/minekube/gate:latest
     network_mode: host
     command: ["--config", "/etc/gate/config.yml"]
-    volumes: ["./gate:/etc/gate"]                   # writable: Gate saves the panel's routes here
+    volumes: ["./gate:/etc/gate:ro"]                # read-only: only gate-agent writes the file
     restart: unless-stopped
     stop_grace_period: 30s
 
-  caddy:                                            # the only way into Gate's API
-    image: caddy:latest
+  agent:                                            # the only way the panel changes routes
+    build: ./agent
+    image: gate-agent:local
     network_mode: host
     env_file: .env
     volumes:
-      - ./Caddyfile:/etc/caddy/Caddyfile:ro
-      - ./enabled:/etc/caddy/enabled:ro
-      - ./lan:/etc/caddy/lan:ro
-      - caddy-data:/data
-      - caddy-config:/config
+      - ./gate:/etc/gate                            # edits config.yml in place
+      - ./lan:/etc/gate-agent/lan:ro
     restart: unless-stopped
-
-volumes:
-  caddy-data:
-  caddy-config:
 ```
 
-Host networking matters: Gate sees the players' real addresses, Caddy sees the tailnet interface, and Gate's API on `127.0.0.1:8080` is reachable by Caddy but not from outside.
+Host networking matters: Gate sees the players' real addresses, gate-agent sees the tailnet interface, and Gate's API on `127.0.0.1:8080` is reachable by gate-agent but not from outside.
 
 ### Gate: `gate/config.yml` for an ingress gateway
 
@@ -414,7 +390,7 @@ In the panel, `gw-home`'s upstream address is the one `gw-eu` dials (`100.x.y.z:
 
 ### Gate: what the panel writes
 
-Once a gateway is managed, the panel replaces `lite.routes` and Gate saves the whole file in expanded form, comments removed; everything outside `lite.routes` stays as you wrote it. With one server, `survival` (allocation `192.168.1.20:25565` on the home node), and the hostname `survival.play.example.com`:
+Once a gateway is managed, gate-agent replaces the list under `lite.routes` with the panel's routes; every other line of the file, comments included, stays as you wrote it, and Gate reloads it. With one server, `survival` (allocation `192.168.1.20:25565` on the home node), and the hostname `survival.play.example.com`:
 
 On `gw-eu`, a hop to the inner gateway. With two inner gateways reaching the node, `backend` would list both, with `strategy: sequential` to try them in order.
 
@@ -481,18 +457,18 @@ config:
         backend: 192.168.1.100:20001
 api:                                 # added, at the top level
   enabled: true
-  bind: 127.0.0.1:8080               # loopback only: Caddy is the way in
+  bind: 127.0.0.1:8080               # loopback only: gate-agent reads it
 ```
 
-Then restart Gate once (`docker compose restart gate`, which drops connected players): Gate doesn't turn its API on through a live reload. After that, nothing in this file needs editing by hand.
+Then restart Gate once (`docker compose restart gate`, which drops connected players): Gate doesn't turn its API on through a live reload. Until you do, gate-agent works without it (`GATE_API=` in its `.env`, see [B1](#b1-check-the-existing-gateways)).
 
 - **`bind`:** without one, Gate listens on `0.0.0.0:25565`. Keep whatever you have.
-- **Copy before the panel takes over:** once the gateway is managed, Gate rewrites this file (expanded, comments removed). Keep a copy of your version.
+- **The file stays yours:** once the gateway is managed, gate-agent rewrites only the `routes:` list; your comments and the rest stay. You can still edit everything outside `lite.routes` by hand.
 - **An inner gateway** (other gateways connect to it with PROXY protocol) also needs `proxyProtocol: true` and `proxyProtocolTrustedProxies` under `config:`, as in the [inner sample](#gate-gateconfigyml-for-an-inner-gateway). If it already takes PROXY connections, it already has both.
 
 What import makes of these routes: each one whose `backend` is a server's allocation in the panel (here `192.168.1.100:20000`) becomes a hostname on that server. `proxyProtocol: true` is kept as that hostname's setting, so the server keeps receiving PROXY headers. If the panel lists the allocation under a different address (`0.0.0.0`, or a public IP), set the node's address in **Topology → Node addresses** first, or import reports the route as static rather than as the server's hostname.
 
-After you switch the gateway to managed, the panel writes the same routes back in its own form. It adds the offline MOTD and ping caching, which a hand-written route usually leaves out, and no catch-all, so Gate closes connections for unknown hostnames without answering:
+After you switch the gateway to managed, the panel writes the same routes back in its own form, and everything outside `routes:` stays as above. It adds the offline MOTD and ping caching, which a hand-written route usually leaves out, and no catch-all, so Gate closes connections for unknown hostnames without answering:
 
 ```yaml
 config:
@@ -523,9 +499,9 @@ api:
 
 **Gateways → Diff** shows exactly these changes before you switch.
 
-### Existing Gate: adding the API front next to it
+### Existing Gate: adding gate-agent next to it
 
-For [path B](#b-add-to-an-existing-setup): if Gate already runs from its own compose file, add Caddy to it rather than starting a second Gate. Gate keeps running; only the new service starts.
+For [path B](#b-add-to-an-existing-setup): if Gate already runs from its own compose file, add gate-agent to it rather than starting a second Gate. Gate keeps running; only the new service starts. Copy `deploy/gate/agent/` next to the compose file first.
 
 ```yaml
 services:
@@ -533,28 +509,22 @@ services:
     image: ghcr.io/minekube/gate:latest
     network_mode: host
     command: ["--config", "/etc/gate/config.yml"]
-    volumes: ["./gate:/etc/gate"]
+    volumes: ["./gate:/etc/gate"]                   # may become :ro at the next Gate restart
     restart: unless-stopped
 
-  caddy:                                            # added
-    image: caddy:latest
-    network_mode: host                              # needs to reach Gate's API on 127.0.0.1:8080
-    env_file: .env                                  # GATE_API_TOKEN, and LAN_PANEL_IPS for the LAN
+  agent:                                            # added
+    build: ./agent                                  # copied from deploy/gate/agent
+    image: gate-agent:local
+    network_mode: host                              # reads Gate's API on 127.0.0.1:8080
+    env_file: .env                                  # GATE_API_TOKEN; LAN_LISTEN and LAN_PANEL_IPS for the LAN
     volumes:
-      - ./Caddyfile:/etc/caddy/Caddyfile:ro         # copied from deploy/gate
-      - ./enabled:/etc/caddy/enabled:ro
-      - ./lan:/etc/caddy/lan:ro
-      - caddy-data:/data
-      - caddy-config:/config
+      - ./gate:/etc/gate                            # the same directory Gate reads
+      - ./lan:/etc/gate-agent/lan:ro
     restart: unless-stopped
-
-volumes:
-  caddy-data:
-  caddy-config:
 ```
 
 ```sh
-docker compose up -d caddy                          # starts Caddy only; Gate is not recreated
+docker compose up -d agent                          # starts gate-agent only; Gate is not recreated
 ```
 
-Your Gate config needs the `api` block from the samples above (`bind: 127.0.0.1:8080`). If it isn't there yet, adding it needs one Gate restart (see [B1](#b1-check-the-existing-gateways)): Gate doesn't turn its API on through a live reload.
+If your Gate config has no `api` block yet, add `GATE_API=` to `.env` until Gate's next restart (see [B1](#b1-check-the-existing-gateways)).

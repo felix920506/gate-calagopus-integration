@@ -2,3 +2,4 @@
 /lab/.run
 /dist
 /lab/panel/build
+__pycache__/

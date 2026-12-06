@@ -3,7 +3,7 @@
 //! No CA is involved. Each side trusts the other's certificate directly:
 //! - the panel keeps each gateway's certificate(s) and accepts nothing else
 //!   on that endpoint;
-//! - the gateway's Caddy keeps the panel's client certificate(s) and refuses
+//! - the gateway's gate-agent keeps the panel's client certificate(s) and refuses
 //!   a TLS client without one.
 //!
 //! Both trust lists may hold more than one certificate, so either side can be

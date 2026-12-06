@@ -19,7 +19,7 @@ Install Tailscale on the panel's host (not in the container) and join it with a 
 No CA is involved. Each side keeps a list of the other's certificates, and only certificates on that list are accepted:
 
 - **The panel trusts the gateway's certificate.** It is pasted or fetched into the gateway's **Gateway certificate (LAN TLS)** field. On that URL the panel accepts nothing else, including certificates from public CAs.
-- **The gateway trusts the panel's client certificate.** The panel creates it on first use; download it under **Settings → LAN client certificate**. The gateway's Caddy refuses any TLS client that doesn't present it, before any HTTP is exchanged.
+- **The gateway trusts the panel's client certificate.** The panel creates it on first use; download it under **Settings → LAN client certificate**. The gateway's gate-agent refuses any TLS client that doesn't present it, before any HTTP is exchanged.
 
 Both lists may hold several certificates, so either side can be rotated without an outage. Add the new certificate on the other side first, switch, then remove the old one:
 
@@ -54,7 +54,7 @@ Certificates are valid for 10 years. Trusting a new gateway certificate in the p
 |---|---|
 | Panel stops changing a gateway | Gateways → **Observe**. Its routes stay as they are. |
 | Panel stops changing DNS | Clear the Cloudflare token in Settings. Records stay. |
-| Remove the extension | Remove it (Admin → Extensions, or `panel-rs extensions remove`). Gateways keep their persisted routes and DNS keeps its records. The tables stay unless you pass `--remove-migrations`, which runs the down migrations and deletes the extension's data. |
+| Remove the extension | Remove it (Admin → Extensions, or `panel-rs extensions remove`). Gateways keep the routes in their config files and DNS keeps its records. The tables stay unless you pass `--remove-migrations`, which runs the down migrations and deletes the extension's data. |
 | Remove the panel's DNS records | In Cloudflare, filter on comment `calagopus-gate:<installation id>:`. |
 
 ## Monitoring

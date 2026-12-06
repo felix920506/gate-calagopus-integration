@@ -3,10 +3,11 @@
 #   player (10.10.0.2) ──public──▶ gw-in-1/2 (direct) ──transit, PROXY──▶ gw-fra-a/b (proxy) ──dc-fra──▶ node-fra
 #                       └─public─▶ gw-in-3  (direct) ─────────────────────────────────────────dc-ams──▶ node-ams
 #
-# Management (Gate APIs, cf-mock, the panel) lives on `mgmt`. gw-in-1's API is
-# only reachable through Caddy (bearer token); the others bind on mgmt.
-# Started by ./lab.sh, which copies gates/*.yml into .run/ first, because
-# ApplyConfig(persist) rewrites the config file.
+# Management (gateway APIs, cf-mock, the panel) lives on `mgmt`. gw-in-1 is
+# managed through gate-agent (deploy/gate/agent, bearer token), the way the
+# gateway kit does it; the others expose Gate's own API on mgmt, the earlier
+# way, so every run covers both. Started by ./lab.sh, which copies
+# gates/*.yml into .run/ first, because the panel writes the config files.
 name: gcp-lab
 
 x-gate: &gate
@@ -25,24 +26,30 @@ x-tools: &tools
 services:
   gw-in-1:
     <<: *gate
-    volumes: ["./.run/gates/gw-in-1:/etc/gate"]
+    # read-only, as in the kit: only gate-agent writes the file
+    volumes: ["./.run/gates/gw-in-1:/etc/gate:ro"]
     networks:
       public: { ipv4_address: 10.10.0.11 }
       transit: { ipv4_address: 10.20.0.11 }
       mgmt: { ipv4_address: 10.50.0.11 }
-  gw-in-1-api:
-    image: caddy:2.10.2-alpine
+  gw-in-1-agent:
+    build: ../deploy/gate/agent
+    image: gcp-lab-gate-agent
     network_mode: "service:gw-in-1"
     environment:
       GATE_API_TOKEN: ${GW_IN_1_TOKEN:-lab-token-gw-in-1}
-      # the panel's address on mgmt (LAN channel, D17)
-      LAN_PANEL_IPS: 10.50.0.3/32
+      # the lab's "tailnet" is mgmt; plain HTTP on 8443
+      TAILNET_LISTEN: 0.0.0.0:8443
+      TAILNET_IPS: 10.50.0.0/24
+      # LAN channel (D17): ext-e2e makes the certificates with
+      # deploy/gate/lan-tls.sh in ./.run/lan/gw-in-1; until then the
+      # agent closes connections on 8446
+      LAN_LISTEN: 0.0.0.0:8446
+      # the panel, and the Docker host (ext-e2e's handshake check)
+      LAN_PANEL_IPS: 10.50.0.3/32 10.50.0.1/32
     volumes:
-      - ./Caddyfile:/etc/caddy/Caddyfile:ro
-      # ext-e2e enables deploy/gate/lan-https.caddy here, with certificates
-      # made by deploy/gate/lan-tls.sh in ./.run/lan/gw-in-1
-      - ./.run/caddy-enabled:/etc/caddy/enabled:ro
-      - ./.run/lan/gw-in-1:/etc/caddy/lan:ro
+      - ./.run/gates/gw-in-1:/etc/gate
+      - ./.run/lan/gw-in-1:/etc/gate-agent/lan:ro
     restart: unless-stopped
   gw-in-2:
     <<: *gate

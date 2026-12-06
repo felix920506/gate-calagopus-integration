@@ -75,6 +75,8 @@ pub struct Live {
     pub config_version: String,
     pub routes: Vec<LiteRoute>,
     pub connections: i64,
+    /// Problems the gateway reported (see `ConfigSnapshot::warnings`).
+    pub warnings: Vec<String>,
 }
 
 pub type LiveMap = BTreeMap<String, Result<Live, String>>;
@@ -115,8 +117,9 @@ pub async fn probe(topo: &mut Topology, clients: &BTreeMap<String, GateClient>, 
             continue;
         };
         match r {
-            Ok((st, snap)) => match parse_gate_config(&snap.payload, Some(st.version.clone())) {
-                Ok(parsed) => {
+            Ok((st, snap)) => match parse_gate_config(&snap.payload, (!st.version.is_empty()).then(|| st.version.clone())) {
+                Ok(mut parsed) => {
+                    parsed.detected.api = st.api.map(|k| k.as_str().to_string());
                     g.detected = Some(parsed.detected);
                     out.insert(
                         g.name.clone(),
@@ -125,6 +128,7 @@ pub async fn probe(topo: &mut Topology, clients: &BTreeMap<String, GateClient>, 
                             config_version: snap.version,
                             routes: parsed.routes,
                             connections: st.lite.map(|l| l.connections).unwrap_or(0),
+                            warnings: snap.warnings,
                         }),
                     );
                 }
@@ -266,6 +270,7 @@ pub async fn apply_gateways(
             outcomes.insert(name, out);
             continue;
         };
+        out.warnings = lv.warnings.clone();
         let live_hosts = hosts(&lv.routes);
         let mut desired = Vec::with_capacity(rendered.len());
         for r in rendered {
@@ -380,7 +385,7 @@ pub async fn apply_gateways(
             }
             Ok(res) => {
                 out.action = format!("applied ({} routes)", desired.len());
-                out.warnings = res.warnings;
+                out.warnings.extend(res.warnings);
                 applied.insert(name.clone(), carried_desired(&desired, &out));
             }
             Err(e) => {

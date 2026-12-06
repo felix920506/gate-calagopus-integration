@@ -215,6 +215,11 @@ export default function Gateways() {
                 <Table.Td>
                   {g.api_url}
                   {g.has_token ? ' (token set)' : ''}
+                  {g.detected?.api && (
+                    <Text size='xs' c='dimmed'>
+                      {g.detected.api === 'agent' ? 'gate-agent (edits config.yml)' : "Gate's API (older kit)"}
+                    </Text>
+                  )}
                   {g.lan_fingerprints?.length > 0 && (
                     <Text size='xs' c='dimmed' title={g.lan_fingerprints.join('\n')}>
                       LAN TLS, pinned {g.lan_fingerprints[0].slice(0, 23)}…
@@ -324,7 +329,7 @@ export default function Gateways() {
             <TextInput label='Name' value={form.name} onChange={(e) => setForm({ ...form, name: e.currentTarget.value })} />
             <TextInput
               label='API URL'
-              description='The tailnet (http://100.x.y.z:8444) or a LAN with self-signed TLS (https://10.0.0.5:8446)'
+              description="gate-agent's address: the tailnet (http://100.x.y.z:8444) or a LAN with self-signed TLS (https://10.0.0.5:8446)"
               value={form.api_url}
               onChange={(e) => setForm({ ...form, api_url: e.currentTarget.value })}
             />

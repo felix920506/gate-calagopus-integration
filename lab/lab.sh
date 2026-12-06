@@ -35,9 +35,9 @@ case "$cmd" in
     until panel exec -T db psql -U panel -d panel -tAc "select to_regclass('public.server_allocations')" | grep -q server_allocations; do sleep 2; done
     panel exec -T db psql -q -U panel -d panel -v ON_ERROR_STOP=1 < seed.sql
     compose down --remove-orphans >/dev/null 2>&1 || true
-    rm -rf .run/gates .run/caddy-enabled .run/lan && mkdir -p .run/gates .run/caddy-enabled .run/lan/gw-in-1
+    rm -rf .run/gates .run/caddy-enabled .run/lan && mkdir -p .run/gates .run/lan/gw-in-1
     for f in gates/*.yml; do n=$(basename "$f" .yml); mkdir -p ".run/gates/$n"; cp "$f" ".run/gates/$n/config.yml"; done
-    compose up -d
+    compose up -d --build
     # the panel (and so the extension) reaches gateway APIs and cf-mock on mgmt
     docker network connect --ip 10.50.0.3 gcp-lab_mgmt gcp-panel-web-1 2>/dev/null || true
     # operator-managed edge records (D8): the panel never touches these

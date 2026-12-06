@@ -117,6 +117,11 @@ export default function Overview({ goTo }: { goTo: (tab: string) => void }) {
                   ) : (
                     <Text size='sm'>{report?.gateways?.[g.name]?.action ?? '-'}</Text>
                   )}
+                  {(report?.gateways?.[g.name]?.warnings ?? []).map((w: string) => (
+                    <Text key={w} c='orange' size='xs'>
+                      {w}
+                    </Text>
+                  ))}
                 </Table.Td>
               </Table.Tr>
             ))}

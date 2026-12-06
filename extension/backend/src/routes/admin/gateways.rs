@@ -151,7 +151,9 @@ async fn probe_and_store(state: &State, id: Uuid) -> Result<serde_json::Value, a
     .await;
     match result {
         Ok((st, snap)) => {
-            let parsed = gate_routing_core::gateconfig::parse_gate_config(&snap.payload, Some(st.version.clone()))?;
+            let version = (!st.version.is_empty()).then(|| st.version.clone());
+            let mut parsed = gate_routing_core::gateconfig::parse_gate_config(&snap.payload, version)?;
+            parsed.detected.api = st.api.map(|k| k.as_str().to_string());
             sqlx::query("UPDATE gate_gateways SET detected = $2, last_error = NULL WHERE uuid = $1")
                 .bind(id)
                 .bind(serde_json::to_value(&parsed.detected)?)
@@ -159,7 +161,8 @@ async fn probe_and_store(state: &State, id: Uuid) -> Result<serde_json::Value, a
                 .await?;
             Ok(json!({
                 "ok": true,
-                "gate_version": st.version, "mode": st.mode, "detected": parsed.detected, "routes": parsed.routes
+                "gate_version": st.version, "mode": st.mode, "api": st.api, "detected": parsed.detected,
+                "routes": parsed.routes, "warnings": snap.warnings
             }))
         }
         Err(e) => {

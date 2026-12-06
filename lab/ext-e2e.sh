@@ -62,6 +62,12 @@ FB=$(gw "{\"name\":\"gw-fra-b\",\"api_url\":\"http://10.50.0.22:8080\",\"upstrea
 gws=$(body GET $A/gateways)
 check "five gateways registered" "$(echo "$gws" | jq length)" "5"
 check "gw-in-1 probed through its token-protected API" "$(echo "$gws" | jq -c '.[]|select(.name=="gw-in-1").detected')" '"inbound_mode":"direct"'
+check "...which is gate-agent, detected by itself" "$(echo "$gws" | jq -r '.[]|select(.name=="gw-in-1").detected.api')" "agent"
+check "...with Gate's version, read through the agent" "$(echo "$gws" | jq -r '.[]|select(.name=="gw-in-1").detected.gate_version')" "v0.83.4"
+check "gw-in-2 is reached through Gate's own API (earlier kit)" "$(echo "$gws" | jq -r '.[]|select(.name=="gw-in-2").detected.api')" "gate-api"
+check "gate-agent refuses a wrong token" "$(docker run --rm --network gcp-lab_mgmt curlimages/curl:8.11.1 -s -o /dev/null -w '%{http_code}' -H 'Authorization: Bearer nope' http://10.50.0.11:8443/v1/status)" "401"
+r=$(docker run --rm --network gcp-lab_transit curlimages/curl:8.11.1 -s -o /dev/null -w '%{http_code}' http://10.20.0.11:8443/v1/status; echo " exit=$?")
+check "...and closes the connection for a source outside its allowed range" "$r" "000 exit=52"
 check "gw-fra-a detected as PROXY-mode" "$(echo "$gws" | jq -c '.[]|select(.name=="gw-fra-a").detected')" '"inbound_mode":"proxy"'
 check "token is not exposed" "$gws" '"has_token":true'
 check_not "...and not its ciphertext" "$gws" 'api_token'
@@ -169,6 +175,12 @@ s=$(body POST $A/sync)
 applied() { echo "$s" | jq -r --arg g "$1" '.gateways[$g].action|if startswith("applied") or startswith("unchanged") then "applied or unchanged" else . end'; }
 check "inner gateways applied" "$(applied gw-fra-a)" "applied or unchanged"
 check "ingress gateways applied" "$(applied gw-in-1)" "applied or unchanged"
+cfg=$(cat .run/gates/gw-in-1/config.yml)
+check "gate-agent wrote the routes into gw-in-1's config.yml" "$cfg" "- host: survival.play.example.com"
+check "...keeping the operator's comments" "$cfg" "# in place: ext-e2e checks that these comments survive"
+check "...and the comment above the routes" "$cfg" "# Gate needs one route; no player sends this host"
+check_not "...without expanding Gate's defaults into it" "$cfg" "onlineMode"
+check "...and Gate runs them (read back through the agent)" "$(body POST $A/gateways/$IN1/probe | jq -r '[.routes[].host]|join(",")')" "survival.play.example.com"
 live=$(echo "$s" | jq -r '.live_hostnames|join(",")')
 check "survival live" "$live" "survival.play.example.com"
 check "generated hostname live" "$live" "0a050000.play.example.com"
@@ -278,9 +290,9 @@ api PATCH $A/gateways/$IN2 '{"api_url":"http://10.50.0.12:8080"}' >/dev/null
 check "back once it answers" "$(body POST $A/gateways/$IN2/probe | jq -c .ok)" "true"
 
 echo "== LAN channel: self-signed mutual TLS (D17)"
-# the gateway side runs the real deploy/gate/lan-tls.sh and lan-https.caddy
+# the gateway side runs the real deploy/gate/lan-tls.sh; gw-in-1's gate-agent
+# serves the LAN channel on 8446 and picks up each change to lan/ by itself
 LT() { LAN_TLS_DIR="$LAB/.run/lan/gw-in-1" "$LAB/../deploy/gate/lan-tls.sh" "$@"; }
-caddy_reload() { docker exec gcp-lab-gw-in-1-api-1 caddy reload --force --config /etc/caddy/Caddyfile >/dev/null 2>&1; }
 lan_probe() { body POST $A/gateways/$IN1/probe; }
 in1() { body GET $A/gateways | jq -r ".[]|select(.name==\"gw-in-1\").$1"; }
 out=$(LT init 10.50.0.11)
@@ -293,7 +305,6 @@ check "...and only its public part is shown" "$(echo "$lan" | jq -r .current.pem
 check_not "...never the key" "$lan" "PRIVATE KEY"
 check "lan-tls.sh trusts the panel's client certificate" "$(echo "$lan" | jq -r .current.pem | LT trust-panel -)" "trusted panel certificate $PFP"
 check "...once" "$(echo "$lan" | jq -r .current.pem | LT trust-panel -)" "already trusted"
-cp "$LAB/../deploy/gate/lan-https.caddy" .run/caddy-enabled/ && caddy_reload
 r=$(curl -sk -o /dev/null -w '%{http_code}' https://10.50.0.11:8446/; echo " exit=$?")
 check "a client without the panel's certificate gets no HTTP answer" "$r" "000 exit="
 check_not "...because the handshake is refused, not the port (curl exit 7)" "$r" "exit=7"
@@ -310,20 +321,20 @@ check "a pass over LAN TLS applies" "$(echo "$s" | jq -r '.gateways["gw-in-1"].e
 check "...and gw-in-1 still routes" "$(ping 10.10.0.11:25565 --host survival.play.example.com --login)" "fra-"
 check "http:// with a pinned certificate is refused" "$(api PATCH $A/gateways/$IN1 '{"api_url":"http://10.50.0.11:8443","api_token":"lab-token-gw-in-1"}')" "needs an https:// API URL"
 
-LT untrust-panel "$PFP" >/dev/null 2>&1; caddy_reload
+LT untrust-panel "$PFP" >/dev/null 2>&1
 check "gateway stops trusting the panel: the probe says so" "$(lan_probe | jqr .error)" "refused the panel's client certificate"
-echo "$lan" | jq -r .current.pem | LT trust-panel - >/dev/null; caddy_reload
+echo "$lan" | jq -r .current.pem | LT trust-panel - >/dev/null
 
 # gateway certificate rotation: stage, trust both in the panel, activate, drop the old one
 NEWFP=$(LT renew 10.50.0.11 | sed -n 's/^Gateway certificate[^:]*: //p')
 BOTH="$PEM$(cat .run/lan/gw-in-1/gateway.next.crt)"
 check "adding the staged certificate in the panel (token re-entered)" "$(api PATCH $A/gateways/$IN1 "$(body_lan "$BOTH" lab-token-gw-in-1)")" "HTTP 200"
-LT activate >/dev/null; caddy_reload
+LT activate >/dev/null
 check "after activate the gateway presents the new certificate" "$(body POST $A/lan/fetch '{"url":"https://10.50.0.11:8446"}' | jqr .fingerprint)" "$NEWFP"
 check "...and the panel still connects" "$(lan_probe | jqr .ok)" "true"
 NEWPEM=$(cat .run/lan/gw-in-1/gateway.crt)
 check "dropping the old certificate needs no token" "$(api PATCH $A/gateways/$IN1 "$(body_lan "$NEWPEM" "")")" "HTTP 200"
-LT renew 10.50.0.11 >/dev/null; LT activate >/dev/null; caddy_reload
+LT renew 10.50.0.11 >/dev/null; LT activate >/dev/null
 check "a gateway certificate the panel never saw is refused" "$(lan_probe | jqr .error)" "presented a certificate the panel does not trust"
 GOOD=$(cat .run/lan/gw-in-1/gateway.crt)
 api PATCH $A/gateways/$IN1 "$(body_lan "$GOOD" lab-token-gw-in-1)" >/dev/null
@@ -333,10 +344,10 @@ check "re-pinned" "$(lan_probe | jqr .ok)" "true"
 n=$(body POST $A/lan/next)
 NFP=$(echo "$n" | jqr .next.fingerprint)
 check "a next client certificate is created" "$NFP" ":"
-echo "$n" | jq -r .next.pem | LT trust-panel - >/dev/null; caddy_reload
+echo "$n" | jq -r .next.pem | LT trust-panel - >/dev/null
 check "promote" "$(body POST $A/lan/promote | jqr .current.fingerprint)" "$NFP"
 check "...the panel presents it and connects" "$(lan_probe | jqr .ok)" "true"
-LT untrust-panel "$PFP" >/dev/null; caddy_reload
+LT untrust-panel "$PFP" >/dev/null
 check "...still connects once the old one is removed on the gateway" "$(lan_probe | jqr .ok)" "true"
 check "promote with nothing staged is refused" "$(api POST $A/lan/promote)" "HTTP 400"
 

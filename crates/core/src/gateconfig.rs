@@ -77,6 +77,7 @@ pub fn parse_gate_config(payload: &str, gate_version: Option<String>) -> Result<
     Ok(ParsedGateConfig {
         detected: Detected {
             gate_version,
+            api: None,
             lite_enabled,
             inbound_mode: if proxy_protocol { InboundMode::Proxy } else { InboundMode::Direct },
             trusted_proxies: trusted,

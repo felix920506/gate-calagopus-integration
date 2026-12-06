@@ -75,6 +75,9 @@ jobs:
           ref: ${{ env.RELEASE_TAG }}
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace --locked
+      # gate-agent, in the image the gateway kit builds for it
+      - run: docker build -t gate-agent deploy/gate/agent
+      - run: docker run --rm -v "$PWD/deploy/gate:/kit:ro" -w /tmp --entrypoint python3 gate-agent -m unittest discover -s /kit/agent -v
 
   build:
     name: Build into the panel (${{ matrix.arch }})

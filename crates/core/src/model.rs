@@ -62,6 +62,10 @@ impl Reach {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Detected {
     pub gate_version: Option<String>,
+    /// How the panel reaches the gateway: `agent` (gate-agent edits the
+    /// config file) or `gate-api` (Gate's own API). Absent in older rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api: Option<String>,
     pub lite_enabled: bool,
     pub inbound_mode: InboundMode,
     pub trusted_proxies: Vec<IpNet>,

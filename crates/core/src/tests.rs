@@ -28,6 +28,7 @@ const S_ZERO: Uuid = Uuid::from_u128(0x43);
 fn detected(mode: InboundMode, trusted: &[&str]) -> Option<Detected> {
     Some(Detected {
         gate_version: Some("v0.83.4".into()),
+        api: None,
         lite_enabled: true,
         inbound_mode: mode,
         trusted_proxies: trusted.iter().map(|s| s.parse().unwrap()).collect(),

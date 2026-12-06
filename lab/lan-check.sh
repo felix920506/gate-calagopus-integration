@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # The LAN control channel (STUDY D17) on a Docker LAN, using the real gateway
-# kit in deploy/gate unchanged: its compose.yml, Caddyfile, lan-https.caddy,
-# lan-tls.sh and nftables.conf, set up the way INSTALL.md describes.
+# kit in deploy/gate unchanged: its compose.yml, gate-agent, lan-tls.sh and
+# nftables.conf, set up the way INSTALL.md describes.
 #
 # Run after lab/ext-e2e.sh. Layout:
 #   gcp_lan 10.70.0.0/24   the private LAN: the panel at 10.70.0.3, the gateway
 #                          host at 10.70.0.10, an intruder at 10.70.0.99
 #   dc-fra                 the gateway host also reaches the FRA node there
-# The "gateway host" is a container whose network namespace Gate and Caddy
+# The "gateway host" is a container whose network namespace Gate and gate-agent
 # share (the kit uses network_mode: host; a small override points it at that
 # container instead), with the kit's nftables rules loaded in it.
 #
@@ -76,7 +76,8 @@ echo "== the gateway kit, as INSTALL.md path A (LAN primary)"
 mkdir -p "$KIT" && cp -r "$LAB/../deploy/gate/." "$KIT/"
 mkdir -p "$KIT/gate" && cp "$KIT/ingress.yml" "$KIT/gate/config.yml"
 TOKEN=$(openssl rand -hex 32)
-sed -e "s/^GATE_API_TOKEN=.*/GATE_API_TOKEN=$TOKEN/" -e "s#^LAN_PANEL_IPS=.*#LAN_PANEL_IPS=$PANEL_IP/32#" "$KIT/env.example" > "$KIT/.env"
+sed -e "s/^GATE_API_TOKEN=.*/GATE_API_TOKEN=$TOKEN/" -e "s/^#LAN_LISTEN=/LAN_LISTEN=/" \
+    -e "s|^#LAN_PANEL_IPS=.*|LAN_PANEL_IPS=$PANEL_IP/32|" "$KIT/env.example" > "$KIT/.env"
 # lab only: the kit's host networking -> the gateway host container
 cat >> "$KIT/.env" <<EOF
 COMPOSE_PROJECT_NAME=gcp-lan-kit
@@ -85,7 +86,7 @@ EOF
 cat > "$KIT/lab-host.override.yml" <<EOF
 services:
   gate: { network_mode: "container:gcp-lan-gw" }
-  caddy: { network_mode: "container:gcp-lan-gw" }
+  agent: { network_mode: "container:gcp-lan-gw" }
 EOF
 chmod 600 "$KIT/.env"
 out=$(cd "$KIT" && ./lan-tls.sh init $GW_IP)
@@ -104,11 +105,11 @@ PFP=$(echo "$lan" | jq -r .current.fingerprint)
 echo "$lan" | jq -r .current.pem > "$KIT/panel-client.pem"
 out=$(cd "$KIT" && ./lan-tls.sh trust-panel panel-client.pem)
 check "the panel's client certificate is trusted on the gateway" "$out" "trusted panel certificate $PFP"
-cp "$KIT/lan-https.caddy" "$KIT/enabled/"
-kit up -d >/dev/null 2>&1
+check "the LAN channel is on in .env" "$(cat "$KIT/.env")" "LAN_LISTEN=0.0.0.0:8446"
+kit up -d --build >/dev/null 2>&1
 up() { docker exec gcp-lan-gw nc -z 127.0.0.1 8446 && docker exec gcp-lan-gw nc -z 127.0.0.1 8080; }
 for _ in $(seq 1 30); do up && break; sleep 1; done
-check "Gate and Caddy run from the kit's compose file" "$(kit ps --format '{{.Service}} {{.State}}' | sort | tr '\n' ' ')" "caddy running gate running"
+check "Gate and gate-agent run from the kit's compose file" "$(kit ps --format '{{.Service}} {{.State}}' | sort | tr '\n' ' ')" "agent running gate running"
 
 f=$(body POST $A/lan/fetch "{\"url\":\"https://$GW_IP:8446\"}")
 check "the panel fetches the gateway certificate over the LAN" "$(echo "$f" | jq -r .fingerprint)" "$GFP"
@@ -129,7 +130,8 @@ r=$(on_lan -sk -o /dev/null -w '%{http_code}' https://$GW_IP:8446/ ; echo " exit
 check_not "an intruder on the LAN (not in panel_lan) can't connect: firewall" "$r" "200"
 docker exec gcp-lan-gw nft add element inet gate panel_lan "{ $BAD_IP }"
 r=$(on_lan -sk -o /dev/null -w '%{http_code}' https://$GW_IP:8446/ 2>&1; echo " exit=$?")
-check "...with the firewall opened, no client certificate: TLS handshake refused" "$r" "exit=56"
+check_not "...with the firewall opened, gate-agent still refuses it (not in LAN_PANEL_IPS)" "$r" "200"
+check_not "...(the connection is closed)" "$r" "exit=0"
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 1 -subj /CN=intruder \
   -addext extendedKeyUsage=clientAuth -keyout "$KIT/intruder.key" -out "$KIT/intruder.crt" 2>/dev/null
 chmod 644 "$KIT/intruder.key"
@@ -151,11 +153,13 @@ s=$(body POST $A/sync)
 check "routes applied over the LAN channel" "$(echo "$s" | jq -r '.gateways["gw-lan"].action')" "applied"
 check "...live" "$(echo "$s" | jq -r '.live_hostnames|join(",")')" "lan.play.example.com"
 check "a player on the LAN reaches the server through it" "$(mcping_lan $GW_IP:25565 --host lan.play.example.com --login)" "fra-creative"
-check "Gate persisted the panel's routes in the kit's gate/config.yml" "$(cat "$KIT/gate/config.yml")" "lan.play.example.com"
+check "gate-agent wrote the panel's routes into the kit's gate/config.yml" "$(cat "$KIT/gate/config.yml")" "- host: lan.play.example.com"
+check "...keeping the template's comments" "$(cat "$KIT/gate/config.yml")" "# Gate refuses an empty list, so this route only fills it"
+check "...and Gate's config stays read-only to Gate" "$(docker inspect gcp-lan-kit-gate-1 --format '{{range .Mounts}}{{.Destination}}:{{.RW}} {{end}}')" "/etc/gate:false"
 
 echo "== restarts"
-kit restart caddy >/dev/null 2>&1; sleep 3
-check "after a Caddy restart" "$(body POST $A/gateways/$GW/probe | jq -r '.ok')" "true"
+kit restart agent >/dev/null 2>&1; sleep 3
+check "after a gate-agent restart" "$(body POST $A/gateways/$GW/probe | jq -r '.ok')" "true"
 docker restart gcp-panel-web-1 >/dev/null; sleep 3; until curl -fs -o /dev/null $PANEL/api/settings; do sleep 2; done
 rm -f "$JAR"; api POST /api/auth/login '{"user":"labadmin","password":"lab-admin-password"}' >/dev/null
 check "after a panel restart (client key kept, encrypted, in the database)" "$(body POST $A/gateways/$GW/probe | jq -r '.ok')" "true"
@@ -164,7 +168,10 @@ check "...the stored key is not plain PEM" "$(psql_panel "select position('PRIVA
 echo "== the certificate alone is not enough"
 on_lan_panel() { docker run --rm --network gcp_lan --ip 10.70.0.98 -v "$KIT:/kit:ro" curlimages/curl:8.11.1 "$@"; }
 docker exec gcp-lan-gw nft add element inet gate panel_lan "{ 10.70.0.98 }"
-sed -i "s#^LAN_PANEL_IPS=.*#LAN_PANEL_IPS=$PANEL_IP/32 10.70.0.98/32#" "$KIT/.env"; kit up -d caddy >/dev/null 2>&1; sleep 3
+sed -i "s#^LAN_PANEL_IPS=.*#LAN_PANEL_IPS=$PANEL_IP/32 10.70.0.98/32#" "$KIT/.env"; kit up -d agent >/dev/null 2>&1; sleep 3
+r=$(on_lan_panel -sk -o /dev/null -w '%{http_code}' https://$GW_IP:8446/ 2>&1; echo " exit=$?")
+check "from an allowed address, no client certificate: no HTTP answer" "$r" "000 exit="
+check_not "...the handshake fails (curl 35/55/56), not the connection (7)" "$r" "exit=7"
 r=$(on_lan_panel -sk --cert /kit/panel-client.pem --key /kit/no-key -o /dev/null -w '%{http_code}' https://$GW_IP:8446/ 2>&1; echo " exit=$?")
 check_not "without the panel's private key its certificate is useless" "$r" "exit=0"
 docker exec gcp-lan-gw nft delete element inet gate panel_lan "{ 10.70.0.98 }"
